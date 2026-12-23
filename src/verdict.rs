@@ -121,6 +121,8 @@ fn issues(
 /// - `result`: JSON object containing test metrics (e.g., `download_mbps`, `upload_mbps`, `ping_ms`, `jitter_ms`, `packet_loss`). Missing numeric fields default to 0.0; presence of `upload_mbps` is used to determine whether upload was tested.
 /// - `bufferbloat`: Optional bufferbloat analysis used to supply `delta_ms` and `grade` for bufferbloat-related diagnostics.
 ///
+/// - `other_issues`: findings from the other tests, listed after the ones above.
+///
 /// # Returns
 /// A `VerdictResult` containing:
 /// - `summary`: a single-sentence verdict derived from the provided metrics and bufferbloat delta.
@@ -138,13 +140,14 @@ fn issues(
 ///     "packet_loss": 0.0
 /// });
 /// // No bufferbloat data available
-/// let verdict = crate::verdict::analyze(&result, None);
+/// let verdict = crate::verdict::analyze(&result, None, vec![]);
 /// assert!(verdict.summary.len() > 0);
 /// assert!(verdict.issues.iter().any(|s| s.contains("Low upload")));
 /// ```
 pub fn analyze(
     result: &Value,
     bufferbloat: Option<&crate::bufferbloat::BufferbloatResult>,
+    other_issues: Vec<String>,
 ) -> VerdictResult {
     let download = result
         .get("download_mbps")
@@ -186,6 +189,8 @@ pub fn analyze(
         issue_list.push(format!("Stalled connections under load: {stalled}%"));
     }
 
+    issue_list.extend(other_issues);
+
     let mut summary = diagnose(download, upload, ping, jitter, loss, delta);
     // "Healthy" above a list of issues contradicts itself.
     if summary == HEALTHY_SUMMARY && !issue_list.is_empty() {
@@ -223,6 +228,7 @@ mod tests {
             upload_loaded_ms: None,
             samples: 50,
             stalled_pct: 0.0,
+            server_stalled_pct: 0.0,
         }
     }
 
@@ -237,7 +243,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(v.summary, "Connection looks healthy.");
         assert_eq!(v.status, "healthy");
         assert!(v.issues.is_empty());
@@ -251,7 +257,7 @@ mod tests {
             "jitter_ms": 5.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(v.status, "low_bandwidth");
     }
 
@@ -263,7 +269,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 10.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(v.status, "problem");
     }
 
@@ -276,7 +282,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 10.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(v.summary, "Packet loss detected, connection is unstable.");
     }
 
@@ -289,7 +295,7 @@ mod tests {
             "packet_loss": 0.0
         });
         let bb = make_bb(201.0, "F");
-        let v = analyze(&r, Some(&bb));
+        let v = analyze(&r, Some(&bb), vec![]);
         assert_eq!(v.summary, "Severe bufferbloat, router queue is overloaded.");
     }
 
@@ -301,7 +307,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(
             v.summary,
             "High latency, likely congestion or poor routing."
@@ -316,7 +322,7 @@ mod tests {
             "jitter_ms": 35.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(v.summary, "High jitter, connection is unstable.");
     }
 
@@ -328,7 +334,7 @@ mod tests {
             "jitter_ms": 5.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(v.summary, "Low bandwidth, ISP speed is the bottleneck.");
     }
 
@@ -341,7 +347,7 @@ mod tests {
             "jitter_ms": 0.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(v.summary, "Low bandwidth, ISP speed is the bottleneck.");
     }
 
@@ -356,7 +362,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(!v.issues.iter().any(|s| s.contains("Low upload")));
     }
 
@@ -369,7 +375,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(v.issues.iter().any(|s| s.contains("Low upload")));
     }
 
@@ -382,7 +388,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(!v.issues.iter().any(|s| s.contains("Low upload")));
     }
 
@@ -396,7 +402,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(v.issues.iter().any(|s| s.contains("Low download")));
     }
 
@@ -409,7 +415,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(!v.issues.iter().any(|s| s.contains("Low download")));
     }
 
@@ -422,7 +428,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(v.issues.iter().any(|s| s.contains("High ping")));
     }
 
@@ -435,7 +441,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(!v.issues.iter().any(|s| s.contains("High ping")));
     }
 
@@ -448,7 +454,7 @@ mod tests {
             "jitter_ms": 25.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(v.issues.iter().any(|s| s.contains("High jitter")));
     }
 
@@ -461,7 +467,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 6.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(v.issues.iter().any(|s| s.contains("Packet loss")));
     }
 
@@ -474,7 +480,7 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 5.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(!v.issues.iter().any(|s| s.contains("Packet loss")));
     }
 
@@ -488,7 +494,7 @@ mod tests {
             "packet_loss": 0.0
         });
         let bb = make_bb(80.0, "C");
-        let v = analyze(&r, Some(&bb));
+        let v = analyze(&r, Some(&bb), vec![]);
         assert!(v.issues.iter().any(|s| s.contains("Bufferbloat grade")));
     }
 
@@ -502,7 +508,7 @@ mod tests {
             "packet_loss": 0.0
         });
         let bb = make_bb(150.0, "D");
-        let v = analyze(&r, Some(&bb));
+        let v = analyze(&r, Some(&bb), vec![]);
         assert!(v.issues.iter().any(|s| s.contains("Bufferbloat grade")));
     }
 
@@ -516,7 +522,7 @@ mod tests {
             "packet_loss": 0.0
         });
         let bb = make_bb(250.0, "F");
-        let v = analyze(&r, Some(&bb));
+        let v = analyze(&r, Some(&bb), vec![]);
         assert!(v.issues.iter().any(|s| s.contains("Bufferbloat grade")));
     }
 
@@ -530,7 +536,7 @@ mod tests {
             "packet_loss": 0.0
         });
         let bb = make_bb(5.0, "A");
-        let v = analyze(&r, Some(&bb));
+        let v = analyze(&r, Some(&bb), vec![]);
         assert!(!v.issues.iter().any(|s| s.contains("Bufferbloat grade")));
     }
 
@@ -544,7 +550,7 @@ mod tests {
             "packet_loss": 0.0
         });
         let bb = make_bb(30.0, "B");
-        let v = analyze(&r, Some(&bb));
+        let v = analyze(&r, Some(&bb), vec![]);
         assert!(!v.issues.iter().any(|s| s.contains("Bufferbloat grade")));
     }
 
@@ -554,7 +560,7 @@ mod tests {
     fn analyze_missing_all_fields_is_download_failure() {
         // All fields absent → download=0 → nothing measured, reported as a failure
         let r = json!({});
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(
             v.summary,
             "Download failed, could not reach the test server."
@@ -571,14 +577,14 @@ mod tests {
             "jitter_ms": 2.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(v.issues.iter().any(|s| s == "Upload failed"));
     }
 
     #[test]
     fn analyze_upload_failure_is_a_problem() {
         let r = json!({ "download_mbps": 100.0, "upload_mbps": 0.0, "ping_ms": 10.0 });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(
             v.summary,
             "Upload failed, the server rejected or dropped it."
@@ -591,14 +597,14 @@ mod tests {
         let mut bb = make_bb(1000.0, "?");
         bb.samples = 5;
         let r = json!({ "download_mbps": 100.0, "ping_ms": 10.0 });
-        assert_eq!(analyze(&r, Some(&bb)).status, "healthy");
+        assert_eq!(analyze(&r, Some(&bb), vec![]).status, "healthy");
     }
 
     #[test]
     fn analyze_download_failure_is_named() {
         // A dead host also fails every ping; the verdict must name the real failure.
         let r = json!({ "download_mbps": 0.0, "packet_loss": 100.0 });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert_eq!(
             v.summary,
             "Download failed, could not reach the test server."
@@ -609,7 +615,7 @@ mod tests {
     #[test]
     fn analyze_never_calls_a_connection_with_issues_healthy() {
         let base = json!({ "download_mbps": 100.0, "upload_mbps": 20.0, "ping_ms": 10.0 });
-        let v = analyze(&base, Some(&make_bb(80.0, "C")));
+        let v = analyze(&base, Some(&make_bb(80.0, "C")), vec![]);
         assert_eq!(
             (v.status.as_str(), v.summary.as_str()),
             ("degraded", LAG_SUMMARY)
@@ -617,14 +623,14 @@ mod tests {
 
         let mut bb = make_bb(2.0, "A+");
         bb.stalled_pct = 13.6;
-        let v = analyze(&base, Some(&bb));
+        let v = analyze(&base, Some(&bb), vec![]);
         assert_eq!(
             (v.status.as_str(), v.summary.as_str()),
             ("degraded", STALL_SUMMARY)
         );
 
         let slow_up = json!({ "download_mbps": 100.0, "upload_mbps": 5.0, "ping_ms": 10.0 });
-        let v = analyze(&slow_up, None);
+        let v = analyze(&slow_up, None, vec![]);
         assert_eq!(
             (v.status.as_str(), v.summary.as_str()),
             ("degraded", DEGRADED_SUMMARY)
@@ -634,7 +640,10 @@ mod tests {
     #[test]
     fn analyze_grade_d_is_a_problem_from_its_first_millisecond() {
         let r = json!({ "download_mbps": 100.0, "ping_ms": 10.0 });
-        assert_eq!(analyze(&r, Some(&make_bb(200.0, "D"))).status, "problem");
+        assert_eq!(
+            analyze(&r, Some(&make_bb(200.0, "D")), vec![]).status,
+            "problem"
+        );
     }
 
     // Regression: multiple issues can be reported simultaneously
@@ -647,7 +656,7 @@ mod tests {
             "jitter_ms": 25.0,
             "packet_loss": 0.0
         });
-        let v = analyze(&r, None);
+        let v = analyze(&r, None, vec![]);
         assert!(v.issues.iter().any(|s| s.contains("Low download")));
         assert!(v.issues.iter().any(|s| s.contains("Low upload")));
         assert!(v.issues.iter().any(|s| s.contains("High ping")));
