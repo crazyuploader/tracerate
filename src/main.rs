@@ -5,6 +5,7 @@ mod families;
 mod history;
 mod info;
 mod live;
+mod otlp;
 mod output;
 mod ratings;
 mod regional;
@@ -13,6 +14,7 @@ mod run;
 mod tester;
 mod util;
 mod verdict;
+mod watch;
 
 use std::sync::Arc;
 
@@ -48,7 +50,9 @@ fn show_history(limit: usize, json: bool) -> i32 {
     }
     let width = console::Term::stdout().size().1 as usize;
     let path = path.display().to_string();
-    for line in output::history_lines(latest, runs.len(), &path, console::colors_enabled(), width) {
+    let trend = history::trend(&runs);
+    let color = console::colors_enabled();
+    for line in output::history_lines(latest, runs.len(), trend.as_ref(), &path, color, width) {
         println!("{line}");
     }
     0
@@ -102,6 +106,7 @@ fn options(cli: &Cli) -> Options {
     };
     Options {
         quick: cli.quick,
+        regions: !cli.quick,
         combined: cli.combined,
         duration_s: cli.duration.unwrap_or(default_s),
         fixed_duration: cli.fixed_duration,
@@ -138,6 +143,12 @@ async fn test_once(cli: &Cli) -> i32 {
         view.changes = save_run(&outcome.to_history(&opts));
     }
 
+    if let Some(endpoint) = &cli.otlp {
+        if let Err(e) = otlp::Exporter::new(endpoint).send(&opts, &outcome).await {
+            eprintln!("warning: {e}");
+        }
+    }
+
     if json {
         return match serde_json::to_string_pretty(&outcome.to_json()) {
             Ok(s) => {
@@ -168,6 +179,24 @@ async fn main() {
     std::process::exit(match &cli.command {
         None => test_once(&cli).await,
         Some(Command::History { limit, json }) => show_history(*limit as usize, *json),
+        Some(Command::Watch {
+            every,
+            count,
+            upload,
+            json,
+            otlp,
+        }) => {
+            // The test flags cannot be combined with a subcommand, so these are
+            // the defaults apart from what makes the tests light.
+            let opts = Options {
+                quick: !upload,
+                regions: false,
+                duration_s: 10.0,
+                ..options(&cli)
+            };
+            let exporter = otlp.as_deref().map(otlp::Exporter::new);
+            watch::watch(&opts, *every, *count, *json, exporter).await
+        }
         Some(Command::Completions { shell }) => {
             let mut cmd = <Cli as clap::CommandFactory>::command();
             clap_complete::generate(*shell, &mut cmd, "tracerate", &mut std::io::stdout());

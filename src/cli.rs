@@ -114,6 +114,18 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Output")]
     pub no_color: bool,
 
+    /// Send the result as OpenTelemetry metrics [default URL: $OTEL_EXPORTER_OTLP_ENDPOINT]
+    #[arg(
+        long,
+        value_name = "URL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_parser = parse_otlp_url,
+        help_heading = "Output"
+    )]
+    pub otlp: Option<String>,
+
     /// Leave this run out of the history
     #[arg(long, help_heading = "Output")]
     pub no_save: bool,
@@ -132,8 +144,55 @@ pub enum Command {
         json: bool,
     },
 
+    /// Test again and again, and warn when the speed drops
+    Watch {
+        /// Time from one test to the next, such as 90s, 30m or 2h
+        #[arg(long, value_name = "TIME", default_value = "30m", value_parser = parse_every)]
+        every: std::time::Duration,
+
+        /// Stop after this many tests
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        count: Option<u32>,
+
+        /// Also test upload
+        #[arg(long)]
+        upload: bool,
+
+        /// Print one JSON object per test and line
+        #[arg(long)]
+        json: bool,
+
+        /// Send each result as OpenTelemetry metrics [default URL: $OTEL_EXPORTER_OTLP_ENDPOINT]
+        #[arg(
+            long,
+            value_name = "URL",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "",
+            value_parser = parse_otlp_url
+        )]
+        otlp: Option<String>,
+    },
+
     /// Print a shell completion script
     Completions { shell: clap_complete::Shell },
+}
+
+/// A time such as "90s", "30m" or "2h", at least one minute.
+fn parse_every(s: &str) -> Result<std::time::Duration, String> {
+    let wrong = || "must be a time such as 90s, 30m or 2h".to_string();
+    let unit = s.chars().last().ok_or_else(wrong)?;
+    let seconds = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        _ => return Err(wrong()),
+    };
+    let number: u32 = s[..s.len() - 1].parse().map_err(|_| wrong())?;
+    match u64::from(number) * seconds {
+        60.. => Ok(std::time::Duration::from_secs(u64::from(number) * seconds)),
+        _ => Err("must be at least 60s".to_string()),
+    }
 }
 
 fn parse_max_data(s: &str) -> Result<f64, String> {
@@ -158,6 +217,14 @@ fn parse_http_url(s: &str) -> Result<String, String> {
         ("http" | "https", Some(_)) => Ok(s.to_string()),
         _ => Err("must be an http(s) URL with a host".into()),
     }
+}
+
+/// Empty for a bare `--otlp`: the environment names the endpoint then.
+fn parse_otlp_url(s: &str) -> Result<String, String> {
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    parse_http_url(s)
 }
 
 fn parse_download_url(s: &str) -> Result<String, String> {
@@ -186,6 +253,27 @@ mod tests {
         }
         for bad in ["0", "-1", "301", "NaN", "inf", "abc"] {
             assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_every_units_and_bounds() {
+        let secs = |s| parse_every(s).map(|d| d.as_secs());
+        assert_eq!(secs("90s"), Ok(90));
+        assert_eq!(secs("30m"), Ok(1800));
+        assert_eq!(secs("2h"), Ok(7200));
+        for bad in [
+            "",
+            "30",
+            "m",
+            "-5m",
+            "1.5h",
+            "59s",
+            "0m",
+            "5µ",
+            "99999999999h",
+        ] {
+            assert!(parse_every(bad).is_err(), "{bad}");
         }
     }
 
@@ -222,6 +310,13 @@ mod tests {
         assert!(parse(&["history", "-n", "0"]).is_err());
         assert!(parse(&["completions", "zsh"]).is_ok());
         assert!(parse(&["completions", "nope"]).is_err());
+        assert_eq!(parse(&["--otlp"]).unwrap().otlp.unwrap(), "");
+        assert_eq!(
+            parse(&["--otlp=http://h:1"]).unwrap().otlp.unwrap(),
+            "http://h:1"
+        );
+        assert!(parse(&["--otlp=h:1"]).is_err());
+        assert!(parse(&["watch", "--every", "1h", "--otlp"]).is_ok());
         // A test flag before a subcommand would be silently ignored.
         assert!(parse(&["--quick", "history"]).is_err());
     }
