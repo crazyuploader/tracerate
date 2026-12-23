@@ -1,8 +1,4 @@
 use serde::Deserialize;
-use std::time::Instant;
-use tokio::net::lookup_host;
-
-use crate::util;
 
 #[derive(Debug, Deserialize)]
 pub struct IpInfoResponse {
@@ -154,19 +150,4 @@ pub async fn get_ip_info() -> InfoResult {
     }
 
     info
-}
-
-/// Measure DNS lookup latency for a hostname in milliseconds.
-///
-/// The lookup duration is rounded to two decimal places; returns `None` on
-/// resolution failure (distinguishing failure from a genuine near-zero result).
-pub async fn measure_dns(hostname: &str) -> Option<f64> {
-    let start = Instant::now();
-    match lookup_host((hostname, 0)).await {
-        Ok(_) => {
-            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-            Some(util::round2(elapsed))
-        }
-        Err(_) => None,
-    }
 }

@@ -7,10 +7,11 @@
 use console::Style;
 
 use crate::bufferbloat::BufferbloatResult;
+use crate::dns::DnsResult;
 use crate::history::Run;
 use crate::info::InfoResult;
 use crate::regional::RegionResult;
-use crate::tester::{Ping, Transfer};
+use crate::tester::{Ping, Progress, Transfer};
 use crate::util;
 use crate::verdict::VerdictResult;
 
@@ -40,8 +41,7 @@ pub struct View {
     pub combined: bool,
     pub info: Option<InfoResult>,
     pub ping: Option<Ping>,
-    /// Outer `None`: not measured yet. Inner `None`: the lookup failed.
-    pub dns_ms: Option<Option<f64>>,
+    pub dns: Option<DnsResult>,
     pub bufferbloat: Option<BufferbloatResult>,
     pub regions: Option<Vec<RegionResult>>,
     pub summary: Option<VerdictResult>,
@@ -89,11 +89,16 @@ impl Lane {
         }
     }
 
-    pub fn progress(&mut self, bytes: u64, elapsed_s: f64) {
+    pub fn progress(&mut self, now: Progress) {
+        let Progress {
+            bytes,
+            elapsed_s,
+            mbps,
+        } = now;
         self.phase = Phase::Running;
         self.bytes = bytes;
         self.elapsed_s = elapsed_s;
-        self.mbps = util::bytes_to_mbps(bytes, elapsed_s);
+        self.mbps = mbps;
         let (t0, b0) = self.last;
         if elapsed_s - t0 >= SAMPLE_S {
             // saturating: a failed upload request takes its bytes back.
@@ -437,32 +442,35 @@ impl View {
                         p.dim(&text)
                     });
                 }
-                // "conn. fail" is honest labeling: this is the TCP connect-failure rate,
-                // not true packet loss (a lost SYN is retried by the kernel).
-                let text = format!("{}% conn. fail", ping.loss_pct);
+                let text = format!("{}% loss", ping.loss_pct);
                 details.push(if ping.loss_pct > 0.0 {
                     p.bad(&text)
                 } else {
                     p.dim(&text)
                 });
-                match self.dns_ms {
-                    Some(Some(ms)) => {
-                        let text = format!("DNS {}", fmt_ms(ms));
-                        details.push(if ms >= 150.0 {
-                            p.warn(&text)
-                        } else {
-                            p.dim(&text)
-                        });
-                    }
-                    Some(None) => details.push(p.bad("DNS failed")),
-                    None => {}
-                }
                 if let (true, Some(lo), Some(hi)) = (self.verbose, ping.low_ms, ping.high_ms) {
                     details.push(p.dim(&format!("low {lo:.1}, high {}", fmt_ms(hi))));
                 }
                 row(p, "Ping", &value, &details, width)
             }
         };
+
+        lines.extend(match &self.dns {
+            None => pending("DNS"),
+            Some(dns) => {
+                let value = match dns.system_ms {
+                    Some(ms) if dns.issue().is_some() => p.warn(&fmt_ms(ms)),
+                    Some(ms) => p.bold(&fmt_ms(ms)),
+                    None => p.bad("failed"),
+                };
+                let others: Vec<String> = dns
+                    .public
+                    .iter()
+                    .filter_map(|r| Some(p.dim(&format!("{} {}", r.name, fmt_ms(r.ms?)))))
+                    .collect();
+                row(p, "DNS", &value, &others, width)
+            }
+        });
 
         match &self.bufferbloat {
             Some(bb) => {
@@ -672,21 +680,47 @@ fn verdict_lines(p: Paint, v: &VerdictResult, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::PublicResolver;
+    use crate::tester::Loaded;
+
+    fn at(bytes: u64, elapsed_s: f64) -> Progress {
+        Progress {
+            bytes,
+            elapsed_s,
+            mbps: util::bytes_to_mbps(bytes, elapsed_s),
+        }
+    }
+
+    fn dns(system_ms: Option<f64>) -> DnsResult {
+        DnsResult {
+            system_ms,
+            public: vec![PublicResolver {
+                name: "Google",
+                ms: Some(12.0),
+            }],
+        }
+    }
+
+    fn loaded(ms: f64) -> Loaded {
+        Loaded {
+            server: vec![ms; 20],
+            ..Default::default()
+        }
+    }
 
     fn transfer(mbps: f64, bytes: u64) -> Transfer {
         Transfer {
             mbps,
             bytes,
-            warmup_bytes: 0,
             elapsed_s: 8.0,
-            loaded_ms: Vec::new(),
+            ..Default::default()
         }
     }
 
     fn lane(mbps: f64) -> Lane {
         let mut lane = Lane::new(8.0);
         for i in 1..=32u64 {
-            lane.progress(i * 1_000_000, i as f64 * 0.25);
+            lane.progress(at(i * 1_000_000, i as f64 * 0.25));
         }
         lane.finish(&transfer(mbps, 32_000_000));
         lane
@@ -713,8 +747,12 @@ mod tests {
                 low_ms: Some(8.15),
                 high_ms: Some(12.1),
             }),
-            dns_ms: Some(Some(21.73)),
-            bufferbloat: crate::bufferbloat::from_samples(Some(8.15), &[83.0; 20], &[90.0; 20]),
+            dns: Some(dns(Some(21.73))),
+            bufferbloat: crate::bufferbloat::from_samples(
+                Some(8.15),
+                &loaded(83.0),
+                Some(&loaded(90.0)),
+            ),
             regions: Some(
                 (0..crate::regional::REGIONS.len())
                     .map(|i| RegionResult {
@@ -747,7 +785,8 @@ mod tests {
             "Bengaluru, IN → Cloudflare BLR (Bangalore) · 203.0.113.7",
             "357.9 Mbps",
             "1.56 Gbps",
-            "jitter 1.6 ms · 0% conn. fail · DNS 21.7 ms",
+            "jitter 1.6 ms · 0% loss",
+            "21.7 ms   Google 12.0 ms",
             "low 8.2, high 12.1 ms",
             "noticeable lag under load",
             "timeout",
@@ -804,7 +843,7 @@ mod tests {
         let full = full_view();
         view.info = full.info;
         view.ping = full.ping;
-        view.dns_ms = full.dns_ms;
+        view.dns = full.dns;
         view.bufferbloat = full.bufferbloat;
         assert_eq!(view.frame(false, 80, Some(1)).len(), waiting);
     }
@@ -821,19 +860,19 @@ mod tests {
             low_ms: None,
             high_ms: None,
         });
-        view.dns_ms = Some(None);
+        view.dns = Some(dns(None));
         view.bufferbloat = None;
         let text = view.frame(false, 80, None).join("\n");
         assert_eq!(text.matches("failed").count(), 3, "{text}");
-        assert!(text.contains("100% conn. fail"));
+        assert!(text.contains("100% loss"));
         assert!(!text.contains("Under load"));
     }
 
     #[test]
     fn lane_survives_shrinking_bytes() {
         let mut lane = Lane::new(10.0);
-        lane.progress(5_000_000, 5.0);
-        lane.progress(1_000_000, 6.0);
+        lane.progress(at(5_000_000, 5.0));
+        lane.progress(at(1_000_000, 6.0));
         assert_eq!(lane.samples, [8.0, 0.0]);
     }
 
@@ -841,7 +880,7 @@ mod tests {
     fn lane_graph_fills_with_time() {
         let mut lane = Lane::new(10.0);
         for i in 1..=20u64 {
-            lane.progress(i * 1_000_000, i as f64 * 0.25);
+            lane.progress(at(i * 1_000_000, i as f64 * 0.25));
         }
         let lines = lane.lines(Paint { color: false }, "x", &Style::new(), 20);
         // 5 of 10 seconds, steady speed: half graph, half track.

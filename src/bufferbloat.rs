@@ -1,3 +1,4 @@
+use crate::tester::{split_stalls, Loaded};
 use crate::util;
 
 #[derive(Clone, serde::Serialize)]
@@ -14,6 +15,8 @@ pub struct BufferbloatResult {
     /// Share of connects under load whose first packet was dropped, in the
     /// worse direction, 0.0-100.0. Not part of the latencies above.
     pub stalled_pct: f64,
+    /// The same towards the test server alone, which may also drop packets itself.
+    pub server_stalled_pct: f64,
     /// Loaded-latency samples behind the grade; below `MIN_GRADED_SAMPLES` the grade is "?".
     pub samples: usize,
 }
@@ -24,59 +27,36 @@ pub const MIN_GRADED_SAMPLES: usize = 20;
 /// Added latency from which bufferbloat counts as severe (grade D or worse).
 pub const SEVERE_DELTA_MS: f64 = 200.0;
 
-/// The kernel resends a lost SYN after 1 s, so a dropped first packet shows up
-/// as a connect that takes at least this long.
-const SYN_RETRY_MS: f64 = 1000.0;
-
 /// Latency under load in one direction.
 struct Direction {
     p90_ms: f64,
     samples: usize,
     stalled_pct: f64,
+    server_stalled_pct: f64,
 }
 
 impl Direction {
-    /// Splits dropped first packets from queueing delay. A connect past
-    /// `SYN_RETRY_MS` is a drop only while the typical one is far quicker;
-    /// when most are that slow, the queue itself is.
-    fn from_samples(samples: &[f64]) -> Option<Self> {
-        if samples.is_empty() {
+    fn from_samples(loaded: &Loaded) -> Option<Self> {
+        if loaded.server.is_empty() {
             return None;
         }
-        let quick = percentile(samples, 50.0) < SYN_RETRY_MS / 2.0;
-        let queued: Vec<f64> = samples
-            .iter()
-            .copied()
-            .filter(|ms| !quick || *ms < SYN_RETRY_MS)
-            .collect();
-        let stalled = samples.len() - queued.len();
+        let share = |stalled: usize, of: usize| stalled as f64 / of as f64 * 100.0;
+        let (queued, stalled) = split_stalls(&loaded.server);
+        let server_stalled_pct = share(stalled, loaded.server.len());
+        // The link drops packets to everyone. What only the server shows is its
+        // own rate limiting, so the smaller share is the link's. A control host
+        // that hardly ever answers in time proves nothing.
+        let (_, stalled) = split_stalls(&loaded.control);
+        let control = (!loaded.control.is_empty()
+            && util::percentile(&loaded.control, 50.0) < 1000.0)
+            .then(|| share(stalled, loaded.control.len()));
         Some(Self {
-            p90_ms: percentile(&queued, 90.0),
+            p90_ms: util::percentile(&queued, 90.0),
             samples: queued.len(),
-            stalled_pct: stalled as f64 / samples.len() as f64 * 100.0,
+            stalled_pct: control.map_or(server_stalled_pct, |c| c.min(server_stalled_pct)),
+            server_stalled_pct,
         })
     }
-}
-
-/// Nearest-rank percentile of a sample list. `pct` is clamped to [0, 100]:
-/// p0 returns the min, p100 the max. Returns 0.0 for an empty list so
-/// callers can treat "no samples" as a neutral zero.
-fn percentile(samples: &[f64], pct: f64) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let mut ordered = samples.to_vec();
-    ordered.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = ordered.len();
-    if pct <= 0.0 {
-        return ordered[0];
-    }
-    if pct >= 100.0 {
-        return ordered[n - 1];
-    }
-    // Nearest-rank: rank = ceil(pct/100 * n), then index = rank - 1.
-    let rank = ((pct / 100.0) * n as f64).ceil() as usize;
-    ordered[rank.clamp(1, n) - 1]
 }
 
 fn grade(delta: f64) -> &'static str {
@@ -104,12 +84,12 @@ fn grade(delta: f64) -> &'static str {
 /// Returns `None` without an idle baseline or any loaded sample.
 pub fn from_samples(
     idle_ms: Option<f64>,
-    download: &[f64],
-    upload: &[f64],
+    download: &Loaded,
+    upload: Option<&Loaded>,
 ) -> Option<BufferbloatResult> {
     let idle = idle_ms?;
     let down = Direction::from_samples(download);
-    let up = Direction::from_samples(upload);
+    let up = upload.and_then(Direction::from_samples);
     let both = || [&down, &up].into_iter().flatten();
 
     // With few samples, p90 is the worst one. Report such numbers, but do not
@@ -124,14 +104,15 @@ pub fn from_samples(
     } else {
         grade(delta)
     };
-    let stalled = both().map(|d| d.stalled_pct).fold(0.0, f64::max);
+    let worst = |pct: fn(&Direction) -> f64| both().map(pct).fold(0.0, f64::max);
     Some(BufferbloatResult {
         idle_ms: util::round2(idle),
         loaded_ms: util::round2(worse.p90_ms),
         delta_ms: util::round2(delta),
         grade: grade.to_string(),
         samples: worse.samples,
-        stalled_pct: util::round1(stalled),
+        stalled_pct: util::round1(worst(|d| d.stalled_pct)),
+        server_stalled_pct: util::round1(worst(|d| d.server_stalled_pct)),
         download_loaded_ms: down.as_ref().map(|d| util::round2(d.p90_ms)),
         upload_loaded_ms: up.as_ref().map(|d| util::round2(d.p90_ms)),
     })
@@ -141,59 +122,24 @@ pub fn from_samples(
 mod tests {
     use super::*;
 
-    // --- percentile ---
-
-    #[test]
-    fn percentile_empty_returns_zero() {
-        assert_eq!(percentile(&[], 90.0), 0.0);
-    }
-
-    #[test]
-    fn percentile_single_sample() {
-        assert_eq!(percentile(&[42.0], 90.0), 42.0);
-    }
-
-    #[test]
-    fn percentile_p0_returns_min() {
-        assert_eq!(percentile(&[3.0, 1.0, 2.0], 0.0), 1.0);
-    }
-
-    #[test]
-    fn percentile_p100_returns_max() {
-        assert_eq!(percentile(&[3.0, 1.0, 2.0], 100.0), 3.0);
-    }
-
-    #[test]
-    fn percentile_p50_of_four_is_second() {
-        // nearest-rank: ceil(0.5 * 4) = 2 → index 1 of sorted [1,2,3,4]
-        assert_eq!(percentile(&[4.0, 2.0, 1.0, 3.0], 50.0), 2.0);
-    }
-
-    #[test]
-    fn percentile_p90_of_ten_is_ninth() {
-        let samples: Vec<f64> = (1..=10).map(|v| v as f64).collect();
-        // ceil(0.9 * 10) = 9 → index 8 → 9.0
-        assert_eq!(percentile(&samples, 90.0), 9.0);
-    }
-
-    #[test]
-    fn percentile_unsorted_input_not_mutated() {
-        let samples = [5.0, 1.0, 3.0];
-        percentile(&samples, 50.0);
-        assert_eq!(samples, [5.0, 1.0, 3.0]);
+    fn on(server: &[f64]) -> Loaded {
+        Loaded {
+            server: server.to_vec(),
+            ..Default::default()
+        }
     }
 
     // --- from_samples ---
 
     #[test]
     fn from_samples_needs_idle_and_loaded() {
-        assert!(from_samples(None, &[50.0], &[]).is_none());
-        assert!(from_samples(Some(20.0), &[], &[]).is_none());
+        assert!(from_samples(None, &on(&[50.0]), None).is_none());
+        assert!(from_samples(Some(20.0), &on(&[]), None).is_none());
     }
 
     #[test]
     fn from_samples_grades_delta_and_splits_directions() {
-        let r = from_samples(Some(20.0), &[60.0; 20], &[]).unwrap();
+        let r = from_samples(Some(20.0), &on(&[60.0; 20]), None).unwrap();
         assert_eq!(r.loaded_ms, 60.0);
         assert_eq!(r.delta_ms, 40.0);
         assert_eq!(r.grade, "B");
@@ -203,7 +149,7 @@ mod tests {
 
     #[test]
     fn from_samples_too_few_is_ungraded() {
-        let r = from_samples(Some(75.0), &[80.0; 12], &[]).unwrap();
+        let r = from_samples(Some(75.0), &on(&[80.0; 12]), None).unwrap();
         assert_eq!(r.grade, "?");
         assert_eq!(r.samples, 12);
     }
@@ -211,7 +157,7 @@ mod tests {
     #[test]
     fn worse_direction_sets_the_grade() {
         // Pooled, the p90 of these would be 30 ms and an A.
-        let r = from_samples(Some(10.0), &[30.0; 300], &[450.0; 30]).unwrap();
+        let r = from_samples(Some(10.0), &on(&[30.0; 300]), Some(&on(&[450.0; 30]))).unwrap();
         assert_eq!(r.loaded_ms, 450.0);
         assert_eq!(r.grade, "F");
         assert_eq!(r.samples, 30);
@@ -219,7 +165,7 @@ mod tests {
 
     #[test]
     fn a_few_slow_samples_do_not_replace_a_gradable_direction() {
-        let r = from_samples(Some(10.0), &[30.0; 50], &[900.0; 3]).unwrap();
+        let r = from_samples(Some(10.0), &on(&[30.0; 50]), Some(&on(&[900.0; 3]))).unwrap();
         assert_eq!(r.grade, "A");
         assert_eq!(r.upload_loaded_ms, Some(900.0));
     }
@@ -229,15 +175,29 @@ mod tests {
         // Measured on a real uplink: 85 ms of queueing, 1 in 7 SYNs dropped.
         let mut up = vec![85.0; 102];
         up.extend([1035.0; 16]);
-        let r = from_samples(Some(10.0), &[80.0; 118], &up).unwrap();
+        let r = from_samples(Some(10.0), &on(&[80.0; 118]), Some(&on(&up))).unwrap();
         assert_eq!(r.upload_loaded_ms, Some(85.0));
         assert_eq!(r.grade, "C");
         assert_eq!(r.stalled_pct, 13.6);
     }
 
     #[test]
+    fn drops_only_the_server_shows_are_not_the_links() {
+        let mut load = on(&[80.0; 97]);
+        load.server.extend([1080.0; 3]);
+        load.control = vec![90.0; 100];
+        let r = from_samples(Some(10.0), &load, None).unwrap();
+        assert_eq!((r.stalled_pct, r.server_stalled_pct), (0.0, 3.0));
+
+        // A blocked control host cannot vouch for the link.
+        load.control = vec![3000.0; 100];
+        let r = from_samples(Some(10.0), &load, None).unwrap();
+        assert_eq!(r.stalled_pct, 3.0);
+    }
+
+    #[test]
     fn a_slow_queue_is_not_mistaken_for_stalls() {
-        let r = from_samples(Some(10.0), &[1500.0; 40], &[]).unwrap();
+        let r = from_samples(Some(10.0), &on(&[1500.0; 40]), None).unwrap();
         assert_eq!(r.grade, "F");
         assert_eq!(r.stalled_pct, 0.0);
     }

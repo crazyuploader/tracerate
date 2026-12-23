@@ -1,5 +1,6 @@
 mod bufferbloat;
 mod cli;
+mod dns;
 mod history;
 mod info;
 mod live;

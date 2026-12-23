@@ -95,56 +95,79 @@ pub fn build_speed_client(timeout_secs: u64) -> reqwest::Client {
         .expect("failed to build HTTP client")
 }
 
-/// Measures TCP latency, packet loss, and jitter to a given host and port by performing multiple connection attempts.
+/// Measures idle latency, jitter and loss with `attempts` TCP connects.
 ///
-/// The host is resolved once and one warm-up connect is discarded, so DNS
-/// lookup and cold-path costs do not show up as latency or jitter. Then
-/// `attempts` sequential TCP connects are made to the resolved address.
+/// Connects start on a fixed schedule, so a slow one does not hold up the
+/// rest. One warm-up connect is discarded, so cold-path costs do not show up
+/// as latency or jitter.
 ///
 /// Returns a [`Ping`]; the latency fields are `None` when every attempt failed.
-pub async fn ping(host: &str, port: u16, attempts: usize) -> Ping {
-    let failed = |ip| Ping {
-        ip,
-        avg_ms: None,
-        loss_pct: 100.0,
-        jitter_ms: None,
-        low_ms: None,
-        high_ms: None,
-    };
-    let addr = match tokio::net::lookup_host((host, port)).await {
-        Ok(mut addrs) => match addrs.find(family_ok) {
-            Some(a) => a,
-            None => return failed(None),
-        },
-        Err(_) => return failed(None),
-    };
+pub async fn ping(addr: SocketAddr, attempts: usize) -> Ping {
+    let _ = connect(addr).await;
+    let probes = (0..attempts).map(|i| async move {
+        tokio::time::sleep(PING_INTERVAL * i as u32).await;
+        tcp_connect_ms(addr).await
+    });
+    let answered: Vec<f64> = futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    Ping::from_samples(addr.ip(), &answered, attempts)
+}
 
-    // Warm-up connect: not counted.
-    let _ = tcp_connect_ms(addr).await;
-
-    let mut results = Vec::new();
-
-    for _ in 0..attempts {
-        let result = tcp_connect_ms(addr).await;
-        results.push(result);
+impl Ping {
+    /// The result when there was no address to ping.
+    pub fn failed() -> Self {
+        Self {
+            ip: None,
+            avg_ms: None,
+            loss_pct: 100.0,
+            jitter_ms: None,
+            low_ms: None,
+            high_ms: None,
+        }
     }
 
-    let valid: Vec<f64> = results.into_iter().flatten().collect();
-    if valid.is_empty() {
-        return failed(Some(addr.ip()));
+    /// `answered` holds the connects that got through, in the order sent.
+    fn from_samples(ip: IpAddr, answered: &[f64], attempts: usize) -> Self {
+        let (valid, _) = split_stalls(answered);
+        if valid.is_empty() {
+            return Self {
+                ip: Some(ip),
+                ..Self::failed()
+            };
+        }
+        // A connect that needed its first packet resent is a lost packet too.
+        let loss = (attempts - valid.len()) as f64 / attempts as f64 * 100.0;
+        let avg = valid.iter().sum::<f64>() / valid.len() as f64;
+        Self {
+            ip: Some(ip),
+            avg_ms: Some(util::round2(avg)),
+            loss_pct: util::round1(loss),
+            jitter_ms: Some(util::round2(jitter(&valid))),
+            low_ms: Some(util::round2(valid.iter().copied().fold(f64::MAX, f64::min))),
+            high_ms: Some(util::round2(valid.iter().copied().fold(0.0, f64::max))),
+        }
     }
+}
 
-    let avg = valid.iter().sum::<f64>() / valid.len() as f64;
-    let loss = ((attempts - valid.len()) as f64 / attempts as f64) * 100.0;
+/// The kernel resends a lost SYN after 1 s, so a dropped first packet shows up
+/// as a connect that takes at least this long.
+const SYN_RETRY_MS: f64 = 1000.0;
 
-    Ping {
-        ip: Some(addr.ip()),
-        avg_ms: Some(util::round2(avg)),
-        loss_pct: util::round1(loss),
-        jitter_ms: Some(util::round2(jitter(&valid))),
-        low_ms: Some(util::round2(valid.iter().copied().fold(f64::MAX, f64::min))),
-        high_ms: Some(util::round2(valid.iter().copied().fold(0.0, f64::max))),
-    }
+/// Splits connect times into real latencies, order kept, and the number whose
+/// first packet was dropped. A connect past `SYN_RETRY_MS` is a drop only while
+/// the typical one is far quicker; when most are that slow, the queue itself is.
+pub fn split_stalls(samples: &[f64]) -> (Vec<f64>, usize) {
+    let quick = util::percentile(samples, 50.0) < SYN_RETRY_MS / 2.0;
+    let kept: Vec<f64> = samples
+        .iter()
+        .copied()
+        .filter(|ms| !quick || *ms < SYN_RETRY_MS)
+        .collect();
+    let stalled = samples.len() - kept.len();
+    (kept, stalled)
 }
 
 /// Result of [`ping`]. Times are milliseconds rounded to two decimals.
@@ -153,7 +176,7 @@ pub struct Ping {
     /// Address the host resolved to and was pinged at.
     pub ip: Option<std::net::IpAddr>,
     pub avg_ms: Option<f64>,
-    /// TCP connect-failure rate, 0.0–100.0.
+    /// Share of connects that failed or lost their first packet, 0.0–100.0.
     pub loss_pct: f64,
     /// Mean absolute difference between consecutive successful samples.
     pub jitter_ms: Option<f64>,
@@ -164,7 +187,7 @@ pub struct Ping {
 /// Mean absolute difference between consecutive samples (the usual jitter
 /// definition). A single outlier moves it far less than max − min does.
 /// Returns 0.0 for fewer than two samples.
-fn jitter(samples: &[f64]) -> f64 {
+pub fn jitter(samples: &[f64]) -> f64 {
     if samples.len() < 2 {
         return 0.0;
     }
@@ -182,23 +205,58 @@ pub async fn resolve_family(host: &str, port: u16) -> Option<SocketAddr> {
         .find(family_ok)
 }
 
-/// Times one TCP connect to `addr`, with a 3 second timeout.
-pub async fn tcp_connect_ms(addr: SocketAddr) -> Option<f64> {
+/// What came of one TCP connect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Connect {
+    /// Connected, in milliseconds.
+    Open(f64),
+    /// Turned away, which still took one round trip, in milliseconds.
+    Refused(f64),
+    /// No answer within `CONNECT_TIMEOUT`.
+    TimedOut,
+    /// Failed locally, for example because there is no route.
+    Unreachable,
+}
+
+/// Times one TCP connect to `addr`.
+pub async fn connect(addr: SocketAddr) -> Connect {
     let start = Instant::now();
-    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(Ok(_)) => {
-            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-            Some(elapsed)
-        }
+    let result = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await;
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    match result {
+        Ok(Ok(_)) => Connect::Open(ms),
+        Ok(Err(e)) => match e.kind() {
+            std::io::ErrorKind::ConnectionRefused => Connect::Refused(ms),
+            std::io::ErrorKind::TimedOut => Connect::TimedOut,
+            _ => Connect::Unreachable,
+        },
+        Err(_) => Connect::TimedOut,
+    }
+}
+
+/// Time of one successful TCP connect to `addr`.
+pub async fn tcp_connect_ms(addr: SocketAddr) -> Option<f64> {
+    match connect(addr).await {
+        Connect::Open(ms) => Some(ms),
         _ => None,
     }
 }
 
-type ProgressCallback = Box<dyn Fn(u64, f64) + Send + Sync>;
+/// Where a running speed test stands.
+#[derive(Clone, Copy, Default)]
+pub struct Progress {
+    pub bytes: u64,
+    pub elapsed_s: f64,
+    /// Speed so far, without the ramp-up.
+    pub mbps: f64,
+}
+
+pub type ProgressCallback = Box<dyn Fn(Progress) + Send + Sync>;
 
 /// Result of a download or upload measurement.
+#[derive(Default)]
 pub struct Transfer {
-    /// Speed over the measurement window, rounded to two decimals.
+    /// Speed once ramped up, rounded to two decimals.
     pub mbps: f64,
     /// Bytes moved inside the measurement window.
     pub bytes: u64,
@@ -206,21 +264,52 @@ pub struct Transfer {
     pub warmup_bytes: u64,
     /// Length of the measurement window in seconds; shorter than requested after a stable stop.
     pub elapsed_s: f64,
-    /// TCP connect times (ms) to the probe address, taken during the window.
-    pub loaded_ms: Vec<f64>,
+    /// Latency samples taken during the window.
+    pub loaded: Loaded,
+}
+
+/// Addresses pinged every `PROBE_INTERVAL` while a speed test loads the link.
+#[derive(Clone, Copy, Default)]
+pub struct Targets {
+    pub server: Option<SocketAddr>,
+    /// A host outside the test server's network. A drop that only the server
+    /// shows is the server's doing, not the link's.
+    pub control: Option<SocketAddr>,
+}
+
+/// TCP connect times in milliseconds to each of the [`Targets`], in the order
+/// sent. A connect without an answer counts as taking `CONNECT_TIMEOUT`.
+#[derive(Clone, Debug, Default)]
+pub struct Loaded {
+    pub server: Vec<f64>,
+    pub control: Vec<f64>,
+}
+
+/// A host unrelated to the test server, reached the same way as `server`.
+pub fn control_address(server: SocketAddr) -> SocketAddr {
+    let ip: IpAddr = if server.is_ipv4() {
+        "8.8.8.8"
+    } else {
+        "2001:4860:4860::8888"
+    }
+    .parse()
+    .expect("valid control address");
+    SocketAddr::new(ip, 443)
 }
 
 /// How a download or upload measurement runs.
 pub struct Window {
     /// Longest the measurement may run, in seconds.
     pub duration_s: f64,
-    /// End early once the running average speed settles or enough data has moved.
+    /// End early once the speed settles or enough data has moved.
     pub stable_stop: bool,
     /// End once warm-up plus measured bytes reach this many bytes.
     pub max_bytes: Option<u64>,
-    /// Address pinged every `PROBE_INTERVAL` during the window, for latency under load.
-    pub probe: Option<SocketAddr>,
+    pub targets: Targets,
 }
+
+/// Time between idle pings.
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(75);
 
 /// Time between latency probes under load.
 const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -239,12 +328,60 @@ const STABLE_MIN_S: f64 = 5.0;
 /// Past `STABLE_MIN_S`, this much data settles the speed by itself. Without it
 /// a fast link that never holds steady would move gigabytes.
 const ENOUGH_BYTES: u64 = 200 * 1024 * 1024;
-/// Number of one-second samples of the running average that must agree.
+/// Number of one-second samples of the speed that must agree.
 const STABLE_SAMPLES: usize = 4;
 /// Largest spread between those samples, as a fraction of the highest one.
 const STABLE_SPREAD: f64 = 0.02;
 
-/// True when the last `STABLE_SAMPLES` running-average samples sit within `STABLE_SPREAD` of each other.
+/// Seconds at the start that do not count towards the speed. TCP is still
+/// ramping up then: in traced uploads, counting them read up to 10% low.
+const RAMP_S: f64 = 2.0;
+/// Largest share of a short window that may be left out as ramp-up.
+const RAMP_SHARE: f64 = 0.4;
+/// Seconds between points of the speed curve.
+const MARK_S: f64 = 0.25;
+
+/// Speed at `(elapsed, bytes)` without the ramp-up. `marks` is the curve so far.
+fn steady_mbps(marks: &[(f64, u64)], elapsed: f64, bytes: u64) -> f64 {
+    let skip = RAMP_S.min(elapsed * RAMP_SHARE);
+    let (t0, b0) = marks
+        .iter()
+        .copied()
+        .take_while(|(t, _)| *t <= skip)
+        .last()
+        .unwrap_or((0.0, 0));
+    // saturating: a failed upload request takes its bytes back.
+    util::bytes_to_mbps(bytes.saturating_sub(b0), elapsed - t0)
+}
+
+/// Pings every target until dropped. Probes start on schedule, not after the
+/// last one returns: waiting out each stall would skip the very moments that
+/// are slow. Dropping the set aborts the probes in it.
+async fn sample_latency(targets: Targets, found: Arc<Mutex<Vec<(usize, u32, f64)>>>) {
+    let addresses = [targets.server, targets.control];
+    let mut probes = task::JoinSet::new();
+    let mut round = 0u32;
+    loop {
+        for (which, addr) in addresses.iter().enumerate() {
+            let Some(addr) = *addr else { continue };
+            let found = found.clone();
+            probes.spawn(async move {
+                let ms = match connect(addr).await {
+                    Connect::Open(ms) => ms,
+                    Connect::TimedOut => CONNECT_TIMEOUT.as_secs_f64() * 1000.0,
+                    Connect::Refused(_) | Connect::Unreachable => return,
+                };
+                let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+                found.push((which, round, ms));
+            });
+        }
+        while probes.try_join_next().is_some() {}
+        round += 1;
+        tokio::time::sleep(PROBE_INTERVAL).await;
+    }
+}
+
+/// True when the last `STABLE_SAMPLES` speed samples sit within `STABLE_SPREAD` of each other.
 fn is_stable(avgs: &[f64]) -> bool {
     if avgs.len() < STABLE_SAMPLES {
         return false;
@@ -285,44 +422,35 @@ async fn measure_window(
     measure_start.store(1, Ordering::Relaxed);
 
     // Latency under load: ping while the transfer saturates the link.
-    let loaded = Arc::new(Mutex::new(Vec::new()));
-    let sampler = w.probe.map(|addr| {
-        let loaded = loaded.clone();
-        task::spawn(async move {
-            // Probes start on schedule, not after the last one returns: waiting
-            // out each stall would skip the very moments that are slow. Aborting
-            // this task drops the set, which aborts the probes in it.
-            let mut probes = task::JoinSet::new();
-            loop {
-                let loaded = loaded.clone();
-                probes.spawn(async move {
-                    if let Some(ms) = tcp_connect_ms(addr).await {
-                        loaded.lock().unwrap_or_else(|e| e.into_inner()).push(ms);
-                    }
-                });
-                while probes.try_join_next().is_some() {}
-                tokio::time::sleep(PROBE_INTERVAL).await;
-            }
-        })
-    });
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let sampler = task::spawn(sample_latency(w.targets, found.clone()));
 
     let end_at = start_instant + std::time::Duration::from_secs_f64(w.duration_s);
-    let mut avgs = Vec::new();
+    let mut speeds = Vec::new();
+    let mut marks: Vec<(f64, u64)> = Vec::new();
 
     while Instant::now() < end_at {
         let bytes = total_bytes.load(Ordering::Relaxed);
         let elapsed = start_instant.elapsed().as_secs_f64();
+        if elapsed >= (marks.len() + 1) as f64 * MARK_S {
+            marks.push((elapsed, bytes));
+        }
+        let mbps = steady_mbps(&marks, elapsed, bytes);
         if let Some(ref cb) = on_progress {
-            cb(bytes, elapsed);
+            cb(Progress {
+                bytes,
+                elapsed_s: elapsed,
+                mbps,
+            });
         }
         if let Some(max) = w.max_bytes {
             if bytes + warmup_bytes.load(Ordering::Relaxed) >= max {
                 break;
             }
         }
-        if w.stable_stop && elapsed >= (avgs.len() + 1) as f64 {
-            avgs.push(util::bytes_to_mbps(bytes, elapsed));
-            if elapsed >= STABLE_MIN_S && (bytes >= ENOUGH_BYTES || is_stable(&avgs)) {
+        if w.stable_stop && elapsed >= (speeds.len() + 1) as f64 {
+            speeds.push(mbps);
+            if elapsed >= STABLE_MIN_S && (bytes >= ENOUGH_BYTES || is_stable(&speeds)) {
                 break;
             }
         }
@@ -331,14 +459,21 @@ async fn measure_window(
 
     stop.store(true, Ordering::Relaxed);
     // Abort rather than await: a connect stuck under load could hold us 3s.
-    if let Some(h) = sampler {
-        h.abort();
-    }
+    sampler.abort();
 
     let elapsed = start_instant.elapsed().as_secs_f64();
     let bytes = total_bytes.load(Ordering::Relaxed);
     let warmup_bytes = warmup_bytes.load(Ordering::Relaxed);
-    let loaded_ms = std::mem::take(&mut *loaded.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+    found.sort_by_key(|(_, round, _)| *round);
+    let series = |which| {
+        let of = found.iter().filter(|(w, _, _)| *w == which);
+        of.map(|(_, _, ms)| *ms).collect()
+    };
+    let loaded = Loaded {
+        server: series(0),
+        control: series(1),
+    };
 
     if elapsed <= 0.0 || bytes == 0 {
         return Transfer {
@@ -346,7 +481,7 @@ async fn measure_window(
             bytes: 0,
             warmup_bytes,
             elapsed_s: elapsed,
-            loaded_ms,
+            loaded,
         };
     }
 
@@ -356,7 +491,7 @@ async fn measure_window(
     let mbps = if elapsed < MIN_WINDOW_S {
         util::bytes_to_mbps(bytes + warmup_bytes, warmup_start.elapsed().as_secs_f64())
     } else {
-        util::bytes_to_mbps(bytes, elapsed)
+        steady_mbps(&marks, elapsed, bytes)
     };
 
     Transfer {
@@ -364,7 +499,7 @@ async fn measure_window(
         bytes,
         warmup_bytes,
         elapsed_s: elapsed,
-        loaded_ms,
+        loaded,
     }
 }
 
@@ -376,8 +511,8 @@ async fn measure_window(
 ///
 /// - `url_template`: URL template containing `"{bytes}"` to be substituted before requests.
 /// - `streams`: Number of concurrent download streams to run.
-/// - `w`: duration, stable stop, data cap, and latency probe.
-/// - `on_progress`: Optional callback invoked periodically as `cb(total_bytes, elapsed_secs)`.
+/// - `w`: duration, stable stop, data cap, and latency targets.
+/// - `on_progress`: Optional callback invoked periodically with a [`Progress`].
 ///
 /// # Returns
 ///
@@ -395,7 +530,7 @@ async fn measure_window(
 /// async fn example_download() {
 ///     // Use Cloudflare speed test template as an example.
 ///     let template = "https://speed.cloudflare.com/__down?bytes={bytes}";
-///     let w = Window { duration_s: 1.0, stable_stop: false, max_bytes: None, probe: None };
+///     let w = Window { duration_s: 1.0, stable_stop: false, max_bytes: None, targets: Default::default() };
 ///     let t = download(template, 1, &w, None).await;
 ///     assert!(t.mbps >= 0.0);
 /// }
@@ -495,7 +630,7 @@ pub async fn download(
 /// - `url`: destination upload endpoint.
 /// - `duration_s`: measurement duration in seconds.
 /// - `streams`: number of concurrent upload tasks.
-/// - `on_progress`: optional callback invoked periodically with `(bytes_uploaded, elapsed_seconds)`.
+/// - `on_progress`: optional callback invoked periodically with a [`Progress`].
 ///
 /// # Returns
 /// A [`Transfer`]. The window can end before `w.duration_s`; see [`Window`].
@@ -506,7 +641,7 @@ pub async fn download(
 /// # use std::sync::Arc;
 /// # use tokio;
 /// # async fn _run() {
-/// let w = crate::tester::Window { duration_s: 1.0, stable_stop: false, max_bytes: None, probe: None };
+/// let w = crate::tester::Window { duration_s: 1.0, stable_stop: false, max_bytes: None, targets: Default::default() };
 /// let t = crate::tester::upload("https://speed.cloudflare.com/__up", 2, &w, None).await;
 /// assert!(t.mbps >= 0.0);
 /// # }
@@ -531,13 +666,7 @@ pub async fn upload(
     match client.post(url).body(vec![0u8; 1024]).send().await {
         Ok(r) if r.status().is_success() => {}
         _ => {
-            return Transfer {
-                mbps: 0.0,
-                bytes: 0,
-                warmup_bytes: 0,
-                elapsed_s: 0.0,
-                loaded_ms: Vec::new(),
-            }
+            return Transfer::default();
         }
     }
 
@@ -675,6 +804,40 @@ mod tests {
         // max - min would report 40 ms here.
         let j = jitter(&[44.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0]);
         assert!((j - 40.0 / 9.0).abs() < 1e-9);
+    }
+
+    // --- steady_mbps ---
+
+    #[test]
+    fn steady_speed_leaves_out_the_ramp() {
+        // 1 MB/s for two seconds, then 10 MB/s.
+        let at = |t: f64| (t, (t.min(2.0) * 1e6 + (t - 2.0).max(0.0) * 10e6) as u64);
+        let marks: Vec<_> = (1..=20).map(|i| at(i as f64 * 0.25)).collect();
+        assert_eq!(steady_mbps(&marks, 5.0, at(5.0).1), 80.0);
+        // Early on, at most 40% is left out, so there is always a speed.
+        assert!(steady_mbps(&marks[..4], 1.0, at(1.0).1) > 0.0);
+        assert_eq!(steady_mbps(&[], 0.0, 0), 0.0);
+        // Bytes taken back after a failed upload must not underflow.
+        assert_eq!(steady_mbps(&marks, 5.0, 0), 0.0);
+    }
+
+    // --- Ping::from_samples ---
+
+    #[test]
+    fn a_resent_first_packet_is_loss_not_latency() {
+        let mut samples = vec![10.0; 28];
+        samples.insert(5, 1010.0);
+        let p = Ping::from_samples([127, 0, 0, 1].into(), &samples, 30);
+        assert_eq!(p.avg_ms, Some(10.0));
+        assert_eq!(p.high_ms, Some(10.0));
+        // One resent and one that never came back, of 30.
+        assert_eq!(p.loss_pct, 6.7);
+    }
+
+    #[test]
+    fn one_lost_ping_is_not_a_problem() {
+        let p = Ping::from_samples([127, 0, 0, 1].into(), &[10.0; 29], 30);
+        assert!(p.loss_pct < 5.0);
     }
 
     // --- is_stable ---

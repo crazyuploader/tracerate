@@ -51,6 +51,27 @@ pub fn bytes_to_mb(bytes: u64) -> f64 {
     bytes as f64 / 1_048_576.0
 }
 
+/// Nearest-rank percentile of a sample list. `pct` is clamped to [0, 100]:
+/// p0 returns the min, p100 the max. Returns 0.0 for an empty list so
+/// callers can treat "no samples" as a neutral zero.
+pub fn percentile(samples: &[f64], pct: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut ordered = samples.to_vec();
+    ordered.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = ordered.len();
+    if pct <= 0.0 {
+        return ordered[0];
+    }
+    if pct >= 100.0 {
+        return ordered[n - 1];
+    }
+    // Nearest-rank: rank = ceil(pct/100 * n), then index = rank - 1.
+    let rank = ((pct / 100.0) * n as f64).ceil() as usize;
+    ordered[rank.clamp(1, n) - 1]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +220,47 @@ mod tests {
         let result = bytes_to_mb(1);
         assert!(result > 0.0);
         assert!(result < 0.000_002);
+    }
+
+    // --- percentile ---
+
+    #[test]
+    fn percentile_empty_returns_zero() {
+        assert_eq!(percentile(&[], 90.0), 0.0);
+    }
+
+    #[test]
+    fn percentile_single_sample() {
+        assert_eq!(percentile(&[42.0], 90.0), 42.0);
+    }
+
+    #[test]
+    fn percentile_p0_returns_min() {
+        assert_eq!(percentile(&[3.0, 1.0, 2.0], 0.0), 1.0);
+    }
+
+    #[test]
+    fn percentile_p100_returns_max() {
+        assert_eq!(percentile(&[3.0, 1.0, 2.0], 100.0), 3.0);
+    }
+
+    #[test]
+    fn percentile_p50_of_four_is_second() {
+        // nearest-rank: ceil(0.5 * 4) = 2 → index 1 of sorted [1,2,3,4]
+        assert_eq!(percentile(&[4.0, 2.0, 1.0, 3.0], 50.0), 2.0);
+    }
+
+    #[test]
+    fn percentile_p90_of_ten_is_ninth() {
+        let samples: Vec<f64> = (1..=10).map(|v| v as f64).collect();
+        // ceil(0.9 * 10) = 9 → index 8 → 9.0
+        assert_eq!(percentile(&samples, 90.0), 9.0);
+    }
+
+    #[test]
+    fn percentile_unsorted_input_not_mutated() {
+        let samples = [5.0, 1.0, 3.0];
+        percentile(&samples, 50.0);
+        assert_eq!(samples, [5.0, 1.0, 3.0]);
     }
 }

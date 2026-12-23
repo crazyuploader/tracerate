@@ -3,18 +3,23 @@
 use std::sync::Arc;
 
 use crate::bufferbloat::{self, BufferbloatResult};
+use crate::dns::{self, DnsResult};
 use crate::history;
 use crate::info::{self, InfoResult};
 use crate::live::Live;
 use crate::output::{Lane, Phase, View};
 use crate::regional::{self, RegionResult};
-use crate::tester;
+use crate::tester::{self, Ping, Targets};
 use crate::util;
 use crate::verdict::{self, VerdictResult};
 
 /// Exit code when the run finished but the verdict found a problem. Not 2:
 /// clap already exits 2 on bad arguments.
 const EXIT_PROBLEM: i32 = 3;
+
+/// Idle pings: enough that a single lost one stays under the 5% the verdict
+/// calls packet loss.
+const IDLE_PINGS: usize = 30;
 
 /// What to test and how.
 pub struct Options {
@@ -39,7 +44,7 @@ pub struct Outcome {
     pub duration_s: u64,
     pub total_bytes: u64,
     pub info: InfoResult,
-    pub dns_ms: Option<f64>,
+    pub dns: DnsResult,
     pub bufferbloat: Option<BufferbloatResult>,
     pub regions: Option<Vec<RegionResult>>,
     /// The `result` object of the JSON output.
@@ -89,7 +94,8 @@ impl Outcome {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "info": self.info,
-            "dns_ms": self.dns_ms,
+            "dns_ms": self.dns.system_ms,
+            "dns": self.dns,
             "started_at": self.started_at(),
             "duration_s": self.duration_s,
             "result": self.result,
@@ -135,12 +141,12 @@ impl Outcome {
 fn lane_progress(
     live: &Arc<Live>,
     lane: fn(&mut View) -> Option<&mut Lane>,
-) -> Option<Box<dyn Fn(u64, f64) + Send + Sync>> {
+) -> Option<tester::ProgressCallback> {
     let live = live.clone();
-    Some(Box::new(move |bytes, elapsed| {
+    Some(Box::new(move |progress| {
         live.update(|v| {
             if let Some(lane) = lane(v) {
-                lane.progress(bytes, elapsed);
+                lane.progress(progress);
             }
         })
     }))
@@ -165,16 +171,18 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
 
     // ISP lookup, DNS timing, and the ping baseline are independent — run
     // them concurrently.
-    let (info, dns_ms, ping) = tokio::join!(
-        info::get_ip_info(),
-        info::measure_dns(server_host),
-        tester::ping(server_host, server_port, 10),
-    );
+    let server = tester::resolve_family(server_host, server_port).await;
+    let (info, dns, ping) = tokio::join!(info::get_ip_info(), dns::measure(), async {
+        match server {
+            Some(addr) => tester::ping(addr, IDLE_PINGS).await,
+            None => Ping::failed(),
+        }
+    });
 
     live.update(|v| {
         v.info = Some(info.clone());
         v.ping = Some(ping.clone());
-        v.dns_ms = Some(dns_ms);
+        v.dns = Some(dns.clone());
         // The server is always Cloudflare unless a custom URL says otherwise.
         if opts.verbose || server_host != tester::SERVER.host {
             let ip = ping.ip.map_or("unresolved".into(), |ip| ip.to_string());
@@ -188,7 +196,10 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         duration_s,
         stable_stop: stable_stop && !opts.fixed_duration,
         max_bytes,
-        probe: ping.ip.map(|ip| std::net::SocketAddr::new(ip, server_port)),
+        targets: Targets {
+            server,
+            control: server.map(tester::control_address),
+        },
     };
 
     // Stable stop is off for --combined: one direction ending early would
@@ -266,8 +277,8 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
     // Graded from pings taken during the speed tests; no extra data used.
     let bufferbloat = bufferbloat::from_samples(
         ping.low_ms,
-        &download.loaded_ms,
-        upload.as_ref().map_or(&[][..], |u| &u.loaded_ms),
+        &download.loaded,
+        upload.as_ref().map(|u| &u.loaded),
     );
 
     live.update(|v| {
@@ -318,14 +329,15 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         "error": null,
     });
 
-    let summary = verdict::analyze(&result, bufferbloat.as_ref());
+    let issues: Vec<String> = dns.issue().into_iter().collect();
+    let summary = verdict::analyze(&result, bufferbloat.as_ref(), issues);
 
     Outcome {
         started: test_start,
         duration_s: test_start_instant.elapsed().as_secs_f64().round() as u64,
         total_bytes: speed_bytes,
         info,
-        dns_ms,
+        dns,
         bufferbloat,
         regions,
         result,
