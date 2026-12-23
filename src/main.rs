@@ -1,11 +1,14 @@
 mod bufferbloat;
 mod cli;
 mod dns;
+mod families;
 mod history;
 mod info;
 mod live;
 mod output;
+mod ratings;
 mod regional;
+mod router;
 mod run;
 mod tester;
 mod util;

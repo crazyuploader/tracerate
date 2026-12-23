@@ -104,16 +104,21 @@ pub fn build_speed_client(timeout_secs: u64) -> reqwest::Client {
 /// Returns a [`Ping`]; the latency fields are `None` when every attempt failed.
 pub async fn ping(addr: SocketAddr, attempts: usize) -> Ping {
     let _ = connect(addr).await;
+    let series = connect_series(addr, attempts).await;
+    let answered: Vec<f64> = series.iter().filter_map(Connect::open_ms).collect();
+    Ping {
+        timed_out: series.contains(&Connect::TimedOut),
+        ..Ping::from_samples(addr.ip(), &answered, attempts)
+    }
+}
+
+/// `attempts` connects started `PING_INTERVAL` apart, in the order sent.
+pub async fn connect_series(addr: SocketAddr, attempts: usize) -> Vec<Connect> {
     let probes = (0..attempts).map(|i| async move {
         tokio::time::sleep(PING_INTERVAL * i as u32).await;
-        tcp_connect_ms(addr).await
+        connect(addr).await
     });
-    let answered: Vec<f64> = futures::future::join_all(probes)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
-    Ping::from_samples(addr.ip(), &answered, attempts)
+    futures::future::join_all(probes).await
 }
 
 impl Ping {
@@ -126,6 +131,7 @@ impl Ping {
             jitter_ms: None,
             low_ms: None,
             high_ms: None,
+            timed_out: false,
         }
     }
 
@@ -148,6 +154,7 @@ impl Ping {
             jitter_ms: Some(util::round2(jitter(&valid))),
             low_ms: Some(util::round2(valid.iter().copied().fold(f64::MAX, f64::min))),
             high_ms: Some(util::round2(valid.iter().copied().fold(0.0, f64::max))),
+            timed_out: false,
         }
     }
 }
@@ -182,6 +189,8 @@ pub struct Ping {
     pub jitter_ms: Option<f64>,
     pub low_ms: Option<f64>,
     pub high_ms: Option<f64>,
+    /// At least one connect got no answer at all, rather than an error.
+    pub timed_out: bool,
 }
 
 /// Mean absolute difference between consecutive samples (the usual jitter
@@ -195,14 +204,19 @@ pub fn jitter(samples: &[f64]) -> f64 {
     total / (samples.len() - 1) as f64
 }
 
-/// First address of `host` in the forced IP family (any family when none is
-/// forced). `None` when the lookup fails or no address matches, so a dead host
-/// is skipped the same way.
+/// Addresses of `host` in the forced IP family (any family when none is
+/// forced), in the system's order of preference. Empty when the lookup fails.
+pub async fn resolve_all(host: &str, port: u16) -> Vec<SocketAddr> {
+    match tokio::net::lookup_host((host, port)).await {
+        Ok(addrs) => addrs.filter(family_ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The preferred one of [`resolve_all`]. `None` also when no address matches,
+/// so a dead host is skipped the same way.
 pub async fn resolve_family(host: &str, port: u16) -> Option<SocketAddr> {
-    tokio::net::lookup_host((host, port))
-        .await
-        .ok()?
-        .find(family_ok)
+    resolve_all(host, port).await.first().copied()
 }
 
 /// What came of one TCP connect.
@@ -216,6 +230,24 @@ pub enum Connect {
     TimedOut,
     /// Failed locally, for example because there is no route.
     Unreachable,
+}
+
+impl Connect {
+    /// Time to connect, if it did.
+    pub fn open_ms(&self) -> Option<f64> {
+        match *self {
+            Self::Open(ms) => Some(ms),
+            _ => None,
+        }
+    }
+
+    /// Time until any answer came, a refusal included.
+    pub fn round_trip_ms(&self) -> Option<f64> {
+        match *self {
+            Self::Open(ms) | Self::Refused(ms) => Some(ms),
+            _ => None,
+        }
+    }
 }
 
 /// Times one TCP connect to `addr`.
@@ -236,10 +268,7 @@ pub async fn connect(addr: SocketAddr) -> Connect {
 
 /// Time of one successful TCP connect to `addr`.
 pub async fn tcp_connect_ms(addr: SocketAddr) -> Option<f64> {
-    match connect(addr).await {
-        Connect::Open(ms) => Some(ms),
-        _ => None,
-    }
+    connect(addr).await.open_ms()
 }
 
 /// Where a running speed test stands.
@@ -258,6 +287,8 @@ pub type ProgressCallback = Box<dyn Fn(Progress) + Send + Sync>;
 pub struct Transfer {
     /// Speed once ramped up, rounded to two decimals.
     pub mbps: f64,
+    /// Speed reached or beaten 80% of the time; `None` for windows too short to tell.
+    pub floor_mbps: Option<f64>,
     /// Bytes moved inside the measurement window.
     pub bytes: u64,
     /// Bytes moved during the warm-up before the window; not part of `mbps`.
@@ -275,6 +306,7 @@ pub struct Targets {
     /// A host outside the test server's network. A drop that only the server
     /// shows is the server's doing, not the link's.
     pub control: Option<SocketAddr>,
+    pub router: Option<SocketAddr>,
 }
 
 /// TCP connect times in milliseconds to each of the [`Targets`], in the order
@@ -283,6 +315,7 @@ pub struct Targets {
 pub struct Loaded {
     pub server: Vec<f64>,
     pub control: Vec<f64>,
+    pub router: Vec<f64>,
 }
 
 /// A host unrelated to the test server, reached the same way as `server`.
@@ -354,11 +387,26 @@ fn steady_mbps(marks: &[(f64, u64)], elapsed: f64, bytes: u64) -> f64 {
     util::bytes_to_mbps(bytes.saturating_sub(b0), elapsed - t0)
 }
 
+/// Fewest half-second speeds that say anything about consistency.
+const MIN_FLOOR_SPEEDS: usize = 4;
+
+/// The speed reached or beaten in 80% of the half seconds after the ramp-up.
+fn floor_mbps(marks: &[(f64, u64)]) -> Option<f64> {
+    let steady: Vec<_> = marks.iter().filter(|(t, _)| *t >= RAMP_S).collect();
+    let speeds: Vec<f64> = steady
+        .iter()
+        .step_by(2)
+        .zip(steady.iter().skip(2).step_by(2))
+        .map(|((t0, b0), (t1, b1))| util::bytes_to_mbps(b1.saturating_sub(*b0), t1 - t0))
+        .collect();
+    (speeds.len() >= MIN_FLOOR_SPEEDS).then(|| util::round2(util::percentile(&speeds, 20.0)))
+}
+
 /// Pings every target until dropped. Probes start on schedule, not after the
 /// last one returns: waiting out each stall would skip the very moments that
 /// are slow. Dropping the set aborts the probes in it.
 async fn sample_latency(targets: Targets, found: Arc<Mutex<Vec<(usize, u32, f64)>>>) {
-    let addresses = [targets.server, targets.control];
+    let addresses = [targets.server, targets.control, targets.router];
     let mut probes = task::JoinSet::new();
     let mut round = 0u32;
     loop {
@@ -369,6 +417,8 @@ async fn sample_latency(targets: Targets, found: Arc<Mutex<Vec<(usize, u32, f64)
                 let ms = match connect(addr).await {
                     Connect::Open(ms) => ms,
                     Connect::TimedOut => CONNECT_TIMEOUT.as_secs_f64() * 1000.0,
+                    // Only the router may be on a port that refuses.
+                    Connect::Refused(ms) if which == 2 => ms,
                     Connect::Refused(_) | Connect::Unreachable => return,
                 };
                 let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,11 +523,13 @@ async fn measure_window(
     let loaded = Loaded {
         server: series(0),
         control: series(1),
+        router: series(2),
     };
 
     if elapsed <= 0.0 || bytes == 0 {
         return Transfer {
             mbps: 0.0,
+            floor_mbps: None,
             bytes: 0,
             warmup_bytes,
             elapsed_s: elapsed,
@@ -496,6 +548,7 @@ async fn measure_window(
 
     Transfer {
         mbps: util::round2(mbps),
+        floor_mbps: floor_mbps(&marks),
         bytes,
         warmup_bytes,
         elapsed_s: elapsed,
@@ -819,6 +872,25 @@ mod tests {
         assert_eq!(steady_mbps(&[], 0.0, 0), 0.0);
         // Bytes taken back after a failed upload must not underflow.
         assert_eq!(steady_mbps(&marks, 5.0, 0), 0.0);
+    }
+
+    #[test]
+    fn floor_is_what_the_link_holds_most_of_the_time() {
+        // 80 Mbps from 2 s on, except for one half second at 8 Mbps.
+        let mut bytes = 0;
+        let marks: Vec<_> = (0..=40)
+            .map(|i| {
+                let t = i as f64 * 0.25;
+                bytes += if t > 4.0 && t <= 4.5 {
+                    250_000
+                } else {
+                    2_500_000
+                };
+                (t, bytes)
+            })
+            .collect();
+        assert_eq!(floor_mbps(&marks), Some(80.0));
+        assert_eq!(floor_mbps(&marks[..12]), None);
     }
 
     // --- Ping::from_samples ---

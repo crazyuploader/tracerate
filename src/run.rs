@@ -4,11 +4,14 @@ use std::sync::Arc;
 
 use crate::bufferbloat::{self, BufferbloatResult};
 use crate::dns::{self, DnsResult};
+use crate::families::{self, Families};
 use crate::history;
 use crate::info::{self, InfoResult};
 use crate::live::Live;
 use crate::output::{Lane, Phase, View};
+use crate::ratings::{self, Facts, Rating};
 use crate::regional::{self, RegionResult};
+use crate::router::{self, RouterResult};
 use crate::tester::{self, Ping, Targets};
 use crate::util;
 use crate::verdict::{self, VerdictResult};
@@ -45,6 +48,10 @@ pub struct Outcome {
     pub total_bytes: u64,
     pub info: InfoResult,
     pub dns: DnsResult,
+    /// `None` when `-4` or `-6` picks one, or the host has no address.
+    pub families: Option<Families>,
+    pub router: Option<RouterResult>,
+    pub ratings: Vec<Rating>,
     pub bufferbloat: Option<BufferbloatResult>,
     pub regions: Option<Vec<RegionResult>>,
     /// The `result` object of the JSON output.
@@ -96,6 +103,9 @@ impl Outcome {
             "info": self.info,
             "dns_ms": self.dns.system_ms,
             "dns": self.dns,
+            "ip_versions": self.families,
+            "router": self.router,
+            "ratings": self.ratings,
             "started_at": self.started_at(),
             "duration_s": self.duration_s,
             "result": self.result,
@@ -132,6 +142,7 @@ impl Outcome {
         view.started_at = self.started_at();
         view.duration_s = self.duration_s;
         view.total_bytes = self.total_bytes;
+        view.ratings = self.ratings;
         view.regions = self.regions;
         view.summary = Some(self.summary);
     }
@@ -171,18 +182,24 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
 
     // ISP lookup, DNS timing, and the ping baseline are independent — run
     // them concurrently.
-    let server = tester::resolve_family(server_host, server_port).await;
-    let (info, dns, ping) = tokio::join!(info::get_ip_info(), dns::measure(), async {
-        match server {
-            Some(addr) => tester::ping(addr, IDLE_PINGS).await,
-            None => Ping::failed(),
-        }
-    });
+    let addresses = tester::resolve_all(server_host, server_port).await;
+    let (info, dns, router, (server, ping, families)) =
+        tokio::join!(info::get_ip_info(), dns::measure(), router::find(), async {
+            let Some(first) = addresses.first() else {
+                return (None, Ping::failed(), None);
+            };
+            let (addr, ping, families) = families::compare(*first, &addresses, IDLE_PINGS).await;
+            let both = opts.ip_family.is_none().then_some(families);
+            (Some(addr), ping, both)
+        });
+    let (router_addr, mut router) = router.unzip();
 
     live.update(|v| {
         v.info = Some(info.clone());
         v.ping = Some(ping.clone());
         v.dns = Some(dns.clone());
+        v.families = families.clone();
+        v.router = router.clone();
         // The server is always Cloudflare unless a custom URL says otherwise.
         if opts.verbose || server_host != tester::SERVER.host {
             let ip = ping.ip.map_or("unresolved".into(), |ip| ip.to_string());
@@ -199,6 +216,7 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         targets: Targets {
             server,
             control: server.map(tester::control_address),
+            router: router_addr,
         },
     };
 
@@ -281,7 +299,12 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         upload.as_ref().map(|u| &u.loaded),
     );
 
+    if let Some(router) = &mut router {
+        router.add_loaded(bufferbloat.as_ref(), &download, upload.as_ref());
+    }
+
     live.update(|v| {
+        v.router = router.clone();
         v.download.finish(&download);
         if let (Some(lane), Some(ul)) = (upload_lane(v), &upload) {
             lane.finish(ul);
@@ -314,9 +337,11 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         "packet_loss": ping.loss_pct,
         "jitter_ms": ping.jitter_ms,
         "download_mbps": download_mbps,
+        "download_floor_mbps": download.floor_mbps,
         "download_bytes": download.bytes,
         "download_duration_s": util::round1(download.elapsed_s),
         "upload_mbps": upload_mbps,
+        "upload_floor_mbps": upload.as_ref().and_then(|u| u.floor_mbps),
         "upload_bytes": upload.as_ref().map_or(0, |u| u.bytes),
         "upload_duration_s": upload.as_ref().map(|u| util::round1(u.elapsed_s)),
         "combined_download_mbps": combined_bytes.map(|_| download_mbps),
@@ -329,7 +354,25 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         "error": null,
     });
 
-    let issues: Vec<String> = dns.issue().into_iter().collect();
+    let graded = bufferbloat.as_ref().filter(|bb| bb.is_graded());
+    let ratings = ratings::rate(&Facts {
+        download_mbps,
+        upload_mbps,
+        ping_ms: ping.avg_ms,
+        jitter_ms: ping.jitter_ms,
+        loss_pct: ping.loss_pct,
+        loaded_ms: graded.map(|bb| bb.loaded_ms),
+        loaded_jitter_ms: graded.map(|bb| bb.loaded_jitter_ms),
+    });
+
+    let issues: Vec<String> = [
+        router.as_ref().and_then(RouterResult::issue),
+        dns.issue(),
+        families.as_ref().and_then(Families::issue),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let summary = verdict::analyze(&result, bufferbloat.as_ref(), issues);
 
     Outcome {
@@ -338,6 +381,9 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         total_bytes: speed_bytes,
         info,
         dns,
+        families,
+        router,
+        ratings,
         bufferbloat,
         regions,
         result,

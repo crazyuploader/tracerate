@@ -8,9 +8,12 @@ use console::Style;
 
 use crate::bufferbloat::BufferbloatResult;
 use crate::dns::DnsResult;
+use crate::families::{Families, Reach};
 use crate::history::Run;
 use crate::info::InfoResult;
+use crate::ratings::{Level, Rating};
 use crate::regional::RegionResult;
+use crate::router::{LagSource, RouterResult};
 use crate::tester::{Ping, Progress, Transfer};
 use crate::util;
 use crate::verdict::VerdictResult;
@@ -42,6 +45,9 @@ pub struct View {
     pub info: Option<InfoResult>,
     pub ping: Option<Ping>,
     pub dns: Option<DnsResult>,
+    pub families: Option<Families>,
+    pub router: Option<RouterResult>,
+    pub ratings: Vec<Rating>,
     pub bufferbloat: Option<BufferbloatResult>,
     pub regions: Option<Vec<RegionResult>>,
     pub summary: Option<VerdictResult>,
@@ -73,6 +79,7 @@ pub struct Lane {
     /// Longest the test may run; the graph fills up over this time.
     pub window_s: f64,
     mbps: f64,
+    floor_mbps: Option<f64>,
     bytes: u64,
     elapsed_s: f64,
     /// Speed in each `SAMPLE_S` slice, for the graph.
@@ -112,12 +119,14 @@ impl Lane {
     pub fn finish(&mut self, t: &Transfer) {
         self.phase = Phase::Done;
         self.mbps = t.mbps;
+        self.floor_mbps = t.floor_mbps;
         self.bytes = t.bytes;
         self.elapsed_s = t.elapsed_s;
     }
 
-    /// Heading, speed, two graph rows and data used, each `width` columns wide.
-    fn lines(&self, p: Paint, title: &str, hue: &Style, width: usize) -> [String; 5] {
+    /// Heading, speed, two graph rows, data used and consistency, each `width`
+    /// columns wide.
+    fn lines(&self, p: Paint, title: &str, hue: &Style, width: usize) -> [String; 6] {
         let idle = self.phase == Phase::Waiting;
         let heading = if idle {
             p.dim(title)
@@ -153,12 +162,25 @@ impl Lane {
         } else {
             String::new()
         };
+        let floor = match self.floor_mbps {
+            Some(mbps) => {
+                let (value, unit) = split_speed(mbps);
+                let long = format!("80% of the time above {value} {unit}");
+                let short = format!("80% above {value} {unit}");
+                [long, short]
+                    .into_iter()
+                    .find(|s| s.chars().count() <= width)
+                    .map_or(String::new(), |s| p.dim(&s))
+            }
+            None => String::new(),
+        };
         [
             heading,
             speed,
             p.with(hue, &top),
             format!("{}{}", p.with(hue, &bottom), p.dim(&track)),
             used,
+            floor,
         ]
         .map(|line| pad(&line, width))
     }
@@ -321,6 +343,9 @@ impl View {
             self.speed(p, width),
             self.latency(p, width, done),
         ];
+        if done && !self.ratings.is_empty() {
+            blocks.push(rating_lines(p, &self.ratings, width));
+        }
         if let Some(regions) = &self.regions {
             blocks.push(region_lines(p, regions, width));
         }
@@ -455,6 +480,49 @@ impl View {
             }
         };
 
+        // Rows that may not apply hold their place until that is known.
+        if self.ping.is_none() {
+            lines.extend(pending("IPv6"));
+            lines.extend(pending("Router"));
+        }
+        if let Some(f) = &self.families {
+            let (value, note) = match f.ipv6 {
+                Reach::Ok { ms } if f.ipv6_is_slow() => (p.warn(&fmt_ms(ms)), None),
+                Reach::Ok { ms } => (p.bold(&fmt_ms(ms)), None),
+                Reach::Broken => (p.bad("broken"), None),
+                Reach::Unavailable => (p.dim("none"), Some("not offered by this network")),
+            };
+            let v4 = match f.ipv4 {
+                Reach::Ok { ms } => format!("IPv4 {}", fmt_ms(ms)),
+                Reach::Broken => "IPv4 broken".to_string(),
+                Reach::Unavailable => "no IPv4".to_string(),
+            };
+            let details: Vec<String> = note.into_iter().map(String::from).chain([v4]).collect();
+            let details: Vec<String> = details.iter().map(|s| p.dim(s)).collect();
+            lines.extend(row(p, "IPv6", &value, &details, width));
+        }
+
+        if let Some(r) = &self.router {
+            let mut details = Vec::new();
+            if let Some(ms) = r.loaded_ms {
+                let added = fmt_ms((ms - r.idle_ms).max(0.0));
+                details.push(p.dim(&format!("+{added} under load")));
+            }
+            details.extend(r.lag_source().map(|source| match source {
+                LagSource::Home => p.warn("most lag is here"),
+                LagSource::Both => p.dim("some lag is here"),
+                LagSource::Beyond => p.dim("lag is past it"),
+                LagSource::Unclear => p.dim("too busy to judge"),
+            }));
+            lines.extend(row(
+                p,
+                "Router",
+                &p.bold(&fmt_ms(r.idle_ms)),
+                &details,
+                width,
+            ));
+        }
+
         lines.extend(match &self.dns {
             None => pending("DNS"),
             Some(dns) => {
@@ -481,6 +549,7 @@ impl View {
                         details.push(p.dim(&format!("{arrow} {}", fmt_ms(ms))));
                     }
                 }
+                details.push(p.dim(&format!("jitter {}", fmt_ms(bb.loaded_jitter_ms))));
                 if bb.stalled_pct > 0.0 {
                     details.push(p.warn(&format!("{}% stalled", bb.stalled_pct)));
                 }
@@ -494,11 +563,44 @@ impl View {
             None if done => {}
             None => {
                 lines.extend(pending("Under load"));
+                // Its details take two lines.
+                lines.push(String::new());
                 lines.extend(pending("Bufferbloat"));
             }
         }
         lines
     }
+}
+
+/// One line of activities, each marked and, if held back, with the reason.
+fn rating_lines(p: Paint, ratings: &[Rating], width: usize) -> Vec<String> {
+    let parts: Vec<String> = ratings
+        .iter()
+        .map(|r| {
+            let mark = match r.level {
+                Level::Good => p.good("✔"),
+                Level::Fair => p.warn("⚠"),
+                Level::Poor => p.bad("✘"),
+            };
+            let reason = match r.limited_by {
+                Some(reason) => p.dim(&format!(" ({reason})")),
+                None => String::new(),
+            };
+            format!("{mark} {}{reason}", r.activity)
+        })
+        .collect();
+    let label = p.dim(&pad("Good for", LABEL_WIDTH));
+    if width < NARROW {
+        let mut lines = vec![label];
+        lines.extend(parts.iter().map(|part| format!("  {part}")));
+        return lines;
+    }
+    let indent = " ".repeat(LABEL_WIDTH);
+    wrap(p, &parts, width - LABEL_WIDTH)
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| format!("{}{l}", if i == 0 { &label } else { &indent }))
+        .collect()
 }
 
 /// The colored grade and what it means in practice.
@@ -711,6 +813,7 @@ mod tests {
     fn transfer(mbps: f64, bytes: u64) -> Transfer {
         Transfer {
             mbps,
+            floor_mbps: Some(290.0),
             bytes,
             elapsed_s: 8.0,
             ..Default::default()
@@ -746,8 +849,31 @@ mod tests {
                 jitter_ms: Some(1.62),
                 low_ms: Some(8.15),
                 high_ms: Some(12.1),
+                timed_out: false,
             }),
             dns: Some(dns(Some(21.73))),
+            families: Some(Families {
+                ipv4: Reach::Ok { ms: 9.9 },
+                ipv6: Reach::Ok { ms: 99.9 },
+            }),
+            router: Some(RouterResult {
+                ip: [192, 168, 1, 1].into(),
+                idle_ms: 2.0,
+                loaded_ms: Some(74.2),
+                lag_share: Some(0.9),
+            }),
+            ratings: vec![
+                Rating {
+                    activity: "4K streaming",
+                    level: Level::Good,
+                    limited_by: None,
+                },
+                Rating {
+                    activity: "Gaming",
+                    level: Level::Fair,
+                    limited_by: Some("lag under load"),
+                },
+            ],
             bufferbloat: crate::bufferbloat::from_samples(
                 Some(8.15),
                 &loaded(83.0),
@@ -787,6 +913,10 @@ mod tests {
             "1.56 Gbps",
             "jitter 1.6 ms · 0% loss",
             "21.7 ms   Google 12.0 ms",
+            "80% of the time above 290.0 Mbps",
+            "99.9 ms   IPv4 9.9 ms",
+            "+72.2 ms under load · most lag is here",
+            "✔ 4K streaming · ⚠ Gaming (lag under load)",
             "low 8.2, high 12.1 ms",
             "noticeable lag under load",
             "timeout",
@@ -845,6 +975,8 @@ mod tests {
         view.ping = full.ping;
         view.dns = full.dns;
         view.bufferbloat = full.bufferbloat;
+        view.families = full.families;
+        view.router = full.router;
         assert_eq!(view.frame(false, 80, Some(1)).len(), waiting);
     }
 
@@ -859,6 +991,7 @@ mod tests {
             jitter_ms: None,
             low_ms: None,
             high_ms: None,
+            timed_out: false,
         });
         view.dns = Some(dns(None));
         view.bufferbloat = None;
