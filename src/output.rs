@@ -9,7 +9,7 @@ use console::Style;
 use crate::bufferbloat::BufferbloatResult;
 use crate::dns::DnsResult;
 use crate::families::{Families, Reach};
-use crate::history::Run;
+use crate::history::{Run, Trend};
 use crate::info::InfoResult;
 use crate::ratings::{Level, Rating};
 use crate::regional::RegionResult;
@@ -684,6 +684,7 @@ fn region_cell(p: Paint, r: &RegionResult, scale: f64, width: usize) -> String {
 pub fn history_lines(
     runs: &[Run],
     total: usize,
+    trend: Option<&Trend>,
     path: &str,
     color: bool,
     term_width: usize,
@@ -756,9 +757,84 @@ pub fn history_lines(
         out.push(line);
     }
     out.push(String::new());
+    if let Some(trend) = trend {
+        out.extend(trend_lines(p, trend, room.min(MAX_WIDTH)));
+        out.push(String::new());
+    }
     out.push(format!("{MARGIN}{}", p.dim(path)));
     out.push(String::new());
     out
+}
+
+/// Speed over time and what is typical, for runs like the latest one.
+fn trend_lines(p: Paint, t: &Trend, width: usize) -> Vec<String> {
+    let speed = |arrow: &str, mbps: f64| {
+        let (value, unit) = split_speed(mbps);
+        format!("{} {} {}", p.dim(arrow), p.bold(&value), p.dim(unit))
+    };
+    let mut parts = vec![speed("↓", t.download)];
+    parts.extend(t.upload.map(|mbps| speed("↑", mbps)));
+    parts.extend(t.ping.map(|ms| p.dim(&format!("ping {}", fmt_ms(ms)))));
+
+    let points = t.speeds.len().min(width);
+    let (top, bottom) = graph(&t.speeds, points);
+    let cyan = Style::new().cyan();
+    let mut lines = vec![
+        format!(
+            "{} {}",
+            p.bold("Trend"),
+            p.dim(&format!("{} runs like the latest", t.speeds.len()))
+        ),
+        p.with(&cyan, &top),
+        p.with(&cyan, &bottom),
+    ];
+    let median = wrap(p, &parts, width.saturating_sub(LABEL_WIDTH));
+    for (i, line) in median.into_iter().enumerate() {
+        let label = if i == 0 { "Median" } else { "" };
+        lines.push(format!("{}{line}", p.dim(&pad(label, LABEL_WIDTH))));
+    }
+    if let Some((from, to, below)) = t.slowest {
+        lines.push(format!(
+            "{}{} {}",
+            p.dim(&pad("Slowest", LABEL_WIDTH)),
+            p.warn(&format!("{from:02}:00-{to:02}:00")),
+            p.dim(&format!("{below}% below median"))
+        ));
+    }
+    lines.into_iter().map(|l| format!("{MARGIN}{l}")).collect()
+}
+
+/// One line per test for `tracerate watch`; `drop` is the usual speed and how
+/// far below it this run is, in percent.
+pub fn watch_line(run: &Run, drop: Option<(f64, u32)>, color: bool) -> String {
+    let p = Paint { color };
+    let speed = |arrow: &str, hue: Style, mbps: f64| {
+        let (value, unit) = split_speed(mbps);
+        format!("{} {} {}", p.with(&hue, arrow), p.bold(&value), p.dim(unit))
+    };
+    let time = run
+        .local_time()
+        .map_or(run.at.clone(), |t| t.format("%Y-%m-%d %H:%M").to_string());
+    let mut parts = vec![p.dim(&time)];
+    if run.download_mbps <= 0.0 {
+        parts.push(p.bad("✘ download failed"));
+        return parts.join("  ");
+    }
+    parts.push(speed("↓", Style::new().cyan(), run.download_mbps));
+    parts.extend(
+        run.upload_mbps
+            .map(|mbps| speed("↑", Style::new().magenta(), mbps)),
+    );
+    parts.extend(run.ping_ms.map(|ms| p.dim(&format!("ping {}", fmt_ms(ms)))));
+    parts.extend(
+        run.loaded_ms
+            .map(|ms| p.dim(&format!("under load {}", fmt_ms(ms)))),
+    );
+    if let Some((usual, pct)) = drop {
+        let (value, unit) = split_speed(usual);
+        parts.push(p.warn(&format!("⚠ {pct}% below usual ({value} {unit})")));
+    }
+    parts.join("  ")
 }
 
 /// The diagnosis, then the measurements behind it.
@@ -1052,12 +1128,22 @@ mod tests {
             loaded_ms: Some(88.3),
             grade: Some("C".into()),
         };
+        let watched = watch_line(&run, Some((2000.0, 38)), false);
+        assert!(watched.contains("↓ 1.23 Gbps  ping 9.8 ms  under load 88.3 ms"));
+        assert!(watched.ends_with("⚠ 38% below usual (2.00 Gbps)"));
         let runs = [run];
-        let wide = history_lines(&runs, 7, "/x", false, 80).join("\n");
+        let trend = Trend {
+            speeds: vec![100.0; 200],
+            download: 100.0,
+            upload: Some(50.0),
+            ping: Some(10.0),
+            slowest: Some((18, 21, 40)),
+        };
+        let wide = history_lines(&runs, 7, None, "/x", false, 80).join("\n");
         for want in ["last 1 of 7", "1.23 Gbps", "—", "88.3 ms", "Grade"] {
             assert!(wide.contains(want), "missing {want:?} in:\n{wide}");
         }
-        let narrow = history_lines(&runs, 7, "/x", true, 45);
+        let narrow = history_lines(&runs, 7, Some(&trend), "/x", true, 45);
         assert!(!narrow.join("").contains("Grade"));
         for line in narrow {
             assert!(console::measure_text_width(&line) <= 45, "{line}");

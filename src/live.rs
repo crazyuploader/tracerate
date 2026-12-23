@@ -83,8 +83,9 @@ impl Live {
         painter.active
     }
 
-    /// Stops drawing and erases the live frame, ready for the final report.
-    pub fn finish(&self) -> MutexGuard<'_, View> {
+    /// Stops drawing, erases the live frame and hands over the view for the
+    /// final report.
+    pub fn finish(&self) -> View {
         let mut painter = lock(&self.painter);
         if painter.active {
             painter.active = false;
@@ -92,7 +93,7 @@ impl Live {
             let _ = painter.term.show_cursor();
             let _ = painter.term.flush();
         }
-        lock(&self.view)
+        std::mem::take(&mut *lock(&self.view))
     }
 
     /// Stops drawing but leaves what was measured so far on screen.

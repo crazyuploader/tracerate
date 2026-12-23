@@ -72,6 +72,23 @@ pub fn percentile(samples: &[f64], pct: f64) -> f64 {
     ordered[rank.clamp(1, n) - 1]
 }
 
+/// Decodes `%XX` sequences. Anything malformed is kept as it is.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .filter(|h| bytes[i] == b'%' && h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(bytes[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +279,12 @@ mod tests {
         let samples = [5.0, 1.0, 3.0];
         percentile(&samples, 50.0);
         assert_eq!(samples, [5.0, 1.0, 3.0]);
+    }
+
+    #[test]
+    fn percent_decode_keeps_malformed_input() {
+        assert_eq!(percent_decode("a%20b%C3%A9"), "a bé");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%+1é"), "%zz%+1é");
     }
 }

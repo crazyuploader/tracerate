@@ -26,7 +26,9 @@ const IDLE_PINGS: usize = 30;
 
 /// What to test and how.
 pub struct Options {
+    /// Skip the upload.
     pub quick: bool,
+    pub regions: bool,
     pub combined: bool,
     pub duration_s: f64,
     pub fixed_duration: bool,
@@ -73,7 +75,7 @@ impl Options {
     }
 
     /// Kind of test, for the history: only runs of one kind compare.
-    fn mode(&self) -> &'static str {
+    pub fn mode(&self) -> &'static str {
         match (self.quick, self.combined) {
             (true, _) => "quick",
             (_, true) => "combined",
@@ -313,7 +315,7 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         v.status = "Pinging regions around the world";
     });
 
-    let regions = if !opts.quick {
+    let regions = if opts.regions {
         Some(regional::ping_regions().await)
     } else {
         None
