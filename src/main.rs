@@ -1,107 +1,120 @@
 pub mod bufferbloat;
 pub mod info;
+pub mod live;
 pub mod output;
 pub mod regional;
 pub mod tester;
 pub mod util;
 pub mod verdict;
 
+use clap::builder::styling::{AnsiColor, Style, Styles};
 use clap::Parser;
+
+use live::Live;
+use output::{Lane, Phase, View};
+
+const HELP_STYLES: Styles = Styles::styled()
+    .header(Style::new().bold())
+    .usage(Style::new().bold())
+    .literal(AnsiColor::Cyan.on_default())
+    .placeholder(Style::new().dimmed());
 
 #[derive(Parser)]
 #[command(
     name = "tracerate",
     version,
-    about = "A no-nonsense CLI internet speed tester"
+    about = "A no-nonsense CLI internet speed tester",
+    styles = HELP_STYLES
 )]
 struct Cli {
-    #[arg(
-        long,
-        default_value_t = false,
-        help = "Skip upload and regional latency tests"
-    )]
+    /// Download only, 10 seconds, no regional latency
+    #[arg(long, help_heading = "Test")]
     quick: bool,
 
+    /// Run download and upload at the same time
+    #[arg(long, conflicts_with = "quick", help_heading = "Test")]
+    combined: bool,
+
+    /// Longest each speed test may run, 1-300 [default: 30, or 10 with --quick]
     #[arg(
         long,
+        value_name = "SECS",
         value_parser = parse_duration,
         allow_negative_numbers = true,
-        help = "Maximum seconds for each download/upload measurement; stops early once the speed is stable [default: 30s, 10s with --quick]"
+        help_heading = "Test"
     )]
     duration: Option<f64>,
 
+    /// Run the full --duration, even once the speed is stable
+    #[arg(long, help_heading = "Test")]
+    fixed_duration: bool,
+
+    /// Parallel streams, 1-32
     #[arg(
         long,
+        value_name = "N",
         default_value_t = 16,
         value_parser = parse_streams,
         allow_negative_numbers = true,
-        help = "Number of parallel streams for download/upload (more streams = higher saturation)"
+        help_heading = "Test"
     )]
     streams: usize,
 
-    #[arg(
-        long,
-        default_value = "pretty",
-        value_parser = ["pretty", "json"],
-        help = "Output format: 'pretty' for human-readable, 'json' for machine-readable"
-    )]
-    output: String,
-
-    #[arg(
-        long,
-        default_value_t = false,
-        help = "Run download and upload simultaneously instead of one after the other"
-    )]
-    combined: bool,
-
-    #[arg(
-        long,
-        default_value = tester::SERVER.download_url,
-        value_parser = parse_download_url,
-        help = "Download URL; must contain {bytes}. Also sets the ping, DNS, and latency-under-load host"
-    )]
-    download_url: String,
-
-    #[arg(
-        long,
-        default_value = tester::SERVER.upload_url,
-        value_parser = parse_http_url,
-        help = "Upload URL (POST target)"
-    )]
-    upload_url: String,
-
-    #[arg(long, default_value_t = false, help = "Disable colored output")]
-    no_color: bool,
-
-    #[arg(
-        short,
-        long,
-        default_value_t = false,
-        help = "Show extra detail: server IP, streams, ping range, test durations"
-    )]
-    verbose: bool,
-
-    #[arg(
-        long,
-        default_value_t = false,
-        help = "Always run the full --duration; turn off stopping once the speed is stable"
-    )]
-    fixed_duration: bool,
-
+    /// Stop after about this much data (uses at most 4 streams)
     #[arg(
         long,
         value_name = "MB",
         value_parser = parse_max_data,
         allow_negative_numbers = true,
-        help = "Stop the speed tests once about this many MB are used (split between download and upload; uses at most 4 streams)"
+        help_heading = "Test"
     )]
     max_data: Option<f64>,
 
-    #[arg(short = '4', long, conflicts_with = "ipv6", help = "Use IPv4 only")]
+    /// Use IPv4 only
+    #[arg(short = '4', long, conflicts_with = "ipv6", help_heading = "Network")]
     ipv4: bool,
 
-    #[arg(short = '6', long, help = "Use IPv6 only")]
+    /// Use IPv6 only
+    #[arg(short = '6', long, help_heading = "Network")]
     ipv6: bool,
+
+    /// Download URL with a {bytes} placeholder; its host is also used for ping and DNS
+    #[arg(
+        long,
+        value_name = "URL",
+        default_value = tester::SERVER.download_url,
+        value_parser = parse_download_url,
+        help_heading = "Network"
+    )]
+    download_url: String,
+
+    /// Upload URL, sent POST requests
+    #[arg(
+        long,
+        value_name = "URL",
+        default_value = tester::SERVER.upload_url,
+        value_parser = parse_http_url,
+        help_heading = "Network"
+    )]
+    upload_url: String,
+
+    /// Output format
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        default_value = "pretty",
+        value_parser = ["pretty", "json"],
+        help_heading = "Output"
+    )]
+    output: String,
+
+    /// Also show the test server, streams and ping range
+    #[arg(short, long, help_heading = "Output")]
+    verbose: bool,
+
+    /// Disable colored output
+    #[arg(long, help_heading = "Output")]
+    no_color: bool,
 }
 
 /// Exit code when the run finished but the verdict found a problem. Not 2:
@@ -147,133 +160,27 @@ fn parse_streams(s: &str) -> Result<usize, String> {
     }
 }
 
-/// Same switch the report uses: off for --no-color, NO_COLOR, or a non-terminal stdout.
-fn colors_on() -> bool {
-    colored::control::SHOULD_COLORIZE.should_colorize()
-}
-
-/// Bar style in `color`; the bar and its message share the color.
-/// `wide_msg` cuts the message to the terminal width, so a bar never wraps
-/// and the line count used to erase the bars stays right.
-fn bar_style(color: &str) -> indicatif::ProgressStyle {
-    let c = if colors_on() {
-        format!(".{color}")
-    } else {
-        String::new()
-    };
-    indicatif::ProgressStyle::default_bar()
-        .template(&format!("{{prefix}}  {{bar:20{c}}}  {{wide_msg:{c}}}"))
-        .expect("invalid progress bar template")
-        .progress_chars("▰▱")
-}
-
-/// Creates a progress bar prefixed with `prefix` and configured for throughput-style updates.
-///
-/// The returned `indicatif::ProgressBar` has a total length of 1000, starts as a cyan
-/// 20-character bar, and is initialized with the message "…".
-///
-/// # Examples
-///
-/// ```
-/// let pb = make_progress_bar("  Downloading —");
-/// assert_eq!(pb.length(), Some(1000));
-/// ```
-fn make_progress_bar(prefix: &str) -> indicatif::ProgressBar {
-    let pb = indicatif::ProgressBar::new(1000)
-        .with_style(bar_style("cyan"))
-        .with_prefix(prefix.to_string());
-    pb.set_message("…");
-    pb
-}
-
-fn progress_msg(mbps: f64, elapsed: f64, bytes: u64) -> String {
-    format!(
-        "{:.2} Mbps  {:.1}s  {:.1} MB",
-        mbps,
-        elapsed,
-        util::bytes_to_mb(bytes)
-    )
-}
-
-/// Color for the live (last ~2s) speed relative to the run average so far.
-fn speed_color(live_mbps: f64, avg_mbps: f64) -> &'static str {
-    if live_mbps >= avg_mbps * 0.9 {
-        "green"
-    } else if live_mbps >= avg_mbps * 0.7 {
-        "yellow"
-    } else {
-        "red"
-    }
-}
-
-/// Leaves the bar on screen with the final speed and data used.
-fn finish_bar(pb: &indicatif::ProgressBar, t: &tester::Transfer) {
-    pb.finish_with_message(progress_msg(t.mbps, t.elapsed_s, t.bytes));
-    // indicatif leaves the cursor on the finished line; move off it so the next bar starts below.
-    if !pb.is_hidden() {
-        eprintln!();
-    }
-}
-
-fn speed_progress_cb(
-    pb: indicatif::ProgressBar,
-    duration_s: f64,
-) -> Box<dyn Fn(u64, f64) + Send + Sync> {
-    // (elapsed, bytes) samples covering the last two seconds, and the color in use.
-    // Two seconds, not one, so a jittery link does not flip colors every tick.
-    let state = std::sync::Mutex::new((std::collections::VecDeque::<(f64, u64)>::new(), "cyan"));
-    Box::new(move |bytes: u64, elapsed: f64| {
-        pb.set_position(((elapsed / duration_s).min(1.0) * 1000.0) as u64);
-        if elapsed <= 0.0 {
-            return;
-        }
-        let avg = util::bytes_to_mbps(bytes, elapsed);
-        pb.set_message(progress_msg(avg, elapsed, bytes));
-
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        let (window, color) = &mut *guard;
-        window.push_back((elapsed, bytes));
-        while window.len() > 1 && window[1].0 <= elapsed - 2.0 {
-            window.pop_front();
-        }
-        // Speeds are noisy while streams ramp up; judge drops only after 5s.
-        let (t0, b0) = window[0];
-        if elapsed >= 5.0 && elapsed > t0 {
-            // saturating: a failed upload request takes its bytes back.
-            let live = util::bytes_to_mbps(bytes.saturating_sub(b0), elapsed - t0);
-            let new = speed_color(live, avg);
-            if new != *color {
-                *color = new;
-                pb.set_style(bar_style(new));
+/// Sends a speed test's progress to one lane of the live view.
+fn lane_progress(
+    live: &std::sync::Arc<Live>,
+    lane: fn(&mut View) -> Option<&mut Lane>,
+) -> Option<Box<dyn Fn(u64, f64) + Send + Sync>> {
+    let live = live.clone();
+    Some(Box::new(move |bytes, elapsed| {
+        live.update(|v| {
+            if let Some(lane) = lane(v) {
+                lane.progress(bytes, elapsed);
             }
-        }
-    })
+        })
+    }))
 }
 
-/// Creates a spinner-style indicatif progress bar configured with a cyan spinner and message.
-///
-/// The spinner is set to tick steadily every 100 milliseconds.
-///
-/// # Examples
-///
-/// ```
-/// let spinner = make_spinner();
-/// spinner.set_message("Starting...");
-/// spinner.finish_and_clear();
-/// ```
-fn make_spinner() -> indicatif::ProgressBar {
-    let s = indicatif::ProgressBar::new_spinner();
-    s.set_style(
-        indicatif::ProgressStyle::default_spinner()
-            .template(if colors_on() {
-                "{spinner:.cyan} {msg}"
-            } else {
-                "{spinner} {msg}"
-            })
-            .expect("invalid spinner template"),
-    );
-    s.enable_steady_tick(std::time::Duration::from_millis(100));
-    s
+fn download_lane(v: &mut View) -> Option<&mut Lane> {
+    Some(&mut v.download)
+}
+
+fn upload_lane(v: &mut View) -> Option<&mut Lane> {
+    v.upload.as_mut()
 }
 
 /// CLI entrypoint that runs the tracerate measurement flow and prints the results.
@@ -294,16 +201,9 @@ async fn main() {
     let cli = Cli::parse();
 
     if cli.no_color {
-        colored::control::set_override(false);
+        console::set_colors_enabled(false);
+        console::set_colors_enabled_stderr(false);
     }
-
-    // Restore the cursor a half-drawn progress bar may have hidden, then exit 130.
-    tokio::spawn(async {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprint!("\r\x1b[2K\x1b[?25h");
-            std::process::exit(130);
-        }
-    });
 
     // Validated by the clap parsers above, so these cannot fail.
     let server_url = reqwest::Url::parse(&cli.download_url.replace("{bytes}", "1"))
@@ -316,9 +216,6 @@ async fn main() {
         .port_or_known_default()
         .unwrap_or(tester::SERVER.port);
 
-    #[cfg(windows)]
-    colored::control::set_virtual_terminal(true).ok();
-
     // Before any client is built: every client and ping reads this.
     if cli.ipv4 || cli.ipv6 {
         let family = if cli.ipv4 {
@@ -329,36 +226,43 @@ async fn main() {
         let _ = tester::IP_FAMILY.set(family);
     }
 
-    if cli.quick && cli.combined {
-        eprintln!(
-            "error: --combined cannot be used with --quick (upload is skipped in quick mode)"
-        );
-        std::process::exit(1);
-    }
-
     let duration_s = cli.duration.unwrap_or(if cli.quick { 10.0 } else { 30.0 });
     let test_upload = !cli.quick;
     let test_regions = !cli.quick;
     let test_combined = cli.combined;
-    let quiet = cli.output == "json";
-    // Same check indicatif uses to decide whether bars are drawn.
-    let console_shown = !quiet && std::io::IsTerminal::is_terminal(&std::io::stderr());
-    // Hide the cursor while bars draw: indicatif pads lines to full width, leaving it blinking at the far right.
-    if console_shown {
-        eprint!("\x1b[?25l");
-    }
+    let json = cli.output == "json";
 
-    if cli.output == "pretty" {
-        output::print_header();
-    }
-
-    let spinner = if cli.output == "pretty" {
-        let s = make_spinner();
-        s.set_message("Looking up your ISP and measuring latency...");
-        s
+    // Under a cap, fewer streams: each stream's buffers and in-flight data
+    // add to the overshoot past the cap.
+    let streams = if cli.max_data.is_some() {
+        cli.streams.min(4)
     } else {
-        indicatif::ProgressBar::hidden()
+        cli.streams
     };
+
+    let view = View {
+        download: Lane::new(duration_s),
+        upload: test_upload.then(|| Lane::new(duration_s)),
+        combined: test_combined,
+        status: "Measuring latency",
+        verbose: cli.verbose,
+        ..Default::default()
+    };
+    // Redrawing needs a real terminal; the report itself goes to stdout.
+    let can_redraw = std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let live = Live::start(view, !json && can_redraw);
+
+    // Leave the partial results readable and the cursor visible, then exit 130.
+    tokio::spawn({
+        let live = live.clone();
+        async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                live.cancel();
+                std::process::exit(130);
+            }
+        }
+    });
 
     let test_start = chrono::Local::now();
     let test_start_instant = std::time::Instant::now();
@@ -371,23 +275,17 @@ async fn main() {
         tester::ping(&server_host, server_port, 10),
     );
 
-    spinner.finish_and_clear();
-
-    let new_bar = |prefix: &str| {
-        if quiet {
-            indicatif::ProgressBar::hidden()
-        } else {
-            make_progress_bar(prefix)
+    live.update(|v| {
+        v.info = Some(info.clone());
+        v.ping = Some(ping.clone());
+        v.dns_ms = Some(dns_ms);
+        // The server is always Cloudflare unless a custom URL says otherwise.
+        if cli.verbose || server_host != tester::SERVER.host {
+            let ip = ping.ip.map_or("unresolved".into(), |ip| ip.to_string());
+            v.server = vec![server_host.clone(), ip, format!("{streams} streams")];
         }
-    };
+    });
 
-    // Under a cap, fewer streams: each stream's buffers and in-flight data
-    // add to the overshoot past the cap.
-    let streams = if cli.max_data.is_some() {
-        cli.streams.min(4)
-    } else {
-        cli.streams
-    };
     // Data cap in bytes, shared between the speed tests (bytes_to_mb uses MiB).
     let max_bytes = cli.max_data.map(|mb| (mb * 1_048_576.0) as u64);
     let window = |stable_stop: bool, max_bytes: Option<u64>| tester::Window {
@@ -401,43 +299,33 @@ async fn main() {
     // leave the other measured without the load the mode exists for.
     let (download, upload) = if test_combined {
         let w = window(false, max_bytes.map(|m| m / 2));
-        let pb = new_bar("  Combined    —");
-        // Download callback drives the bar with dl+ul bytes; upload callback only shares its count.
-        let ul_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let ul_for_dl = ul_bytes.clone();
-        let cb = speed_progress_cb(pb.clone(), duration_s);
+        live.update(|v| {
+            v.status = "Testing download and upload together";
+            v.download.phase = Phase::WarmUp;
+            if let Some(lane) = upload_lane(v) {
+                lane.phase = Phase::WarmUp;
+            }
+        });
         let (dl, ul) = tokio::join!(
             tester::download(
                 &cli.download_url,
                 streams,
                 &w,
-                Some(Box::new(move |b, e| cb(
-                    b + ul_for_dl.load(std::sync::atomic::Ordering::Relaxed),
-                    e
-                ))),
+                lane_progress(&live, download_lane),
             ),
             tester::upload(
                 &cli.upload_url,
                 streams,
                 &w,
-                Some(Box::new(move |b, _| {
-                    ul_bytes.store(b, std::sync::atomic::Ordering::Relaxed)
-                })),
+                lane_progress(&live, upload_lane),
             ),
-        );
-        finish_bar(
-            &pb,
-            &tester::Transfer {
-                mbps: dl.mbps + ul.mbps,
-                bytes: dl.bytes + ul.bytes,
-                warmup_bytes: 0,
-                elapsed_s: dl.elapsed_s,
-                loaded_ms: Vec::new(),
-            },
         );
         (dl, Some(ul))
     } else {
-        let pb = new_bar("  Downloading —");
+        live.update(|v| {
+            v.status = "Testing download";
+            v.download.phase = Phase::WarmUp;
+        });
         // Half the cap for download when upload follows; upload gets what is left.
         let dl_cap = if test_upload {
             max_bytes.map(|m| m / 2)
@@ -448,22 +336,26 @@ async fn main() {
             &cli.download_url,
             streams,
             &window(true, dl_cap),
-            Some(speed_progress_cb(pb.clone(), duration_s)),
+            lane_progress(&live, download_lane),
         )
         .await;
-        finish_bar(&pb, &dl);
 
         let ul = if test_upload {
-            let pb = new_bar("  Uploading   —");
+            live.update(|v| {
+                v.status = "Testing upload";
+                v.download.finish(&dl);
+                if let Some(lane) = upload_lane(v) {
+                    lane.phase = Phase::WarmUp;
+                }
+            });
             let ul_cap = max_bytes.map(|m| m.saturating_sub(dl.bytes + dl.warmup_bytes));
             let ul = tester::upload(
                 &cli.upload_url,
                 streams,
                 &window(true, ul_cap),
-                Some(speed_progress_cb(pb.clone(), duration_s)),
+                lane_progress(&live, upload_lane),
             )
             .await;
-            finish_bar(&pb, &ul);
             Some(ul)
         } else {
             None
@@ -475,17 +367,6 @@ async fn main() {
         + download.warmup_bytes
         + upload.as_ref().map_or(0, |u| u.bytes + u.warmup_bytes);
 
-    // Speed bars stay on screen while the remaining tests run; erased before the report.
-    let bar_lines = if test_combined || !test_upload { 1 } else { 2 } + 1;
-    let spinner = if !quiet {
-        if console_shown {
-            eprintln!();
-        }
-        make_spinner()
-    } else {
-        indicatif::ProgressBar::hidden()
-    };
-
     // Graded from pings taken during the speed tests; no extra data used.
     let bufferbloat = bufferbloat::from_samples(
         ping.low_ms,
@@ -493,8 +374,16 @@ async fn main() {
         upload.as_ref().map_or(&[][..], |u| &u.loaded_ms),
     );
 
+    live.update(|v| {
+        v.download.finish(&download);
+        if let (Some(lane), Some(ul)) = (upload_lane(v), &upload) {
+            lane.finish(ul);
+        }
+        v.bufferbloat = bufferbloat.clone();
+        v.status = "Pinging regions around the world";
+    });
+
     let regions = if test_regions {
-        spinner.set_message("Pinging regional servers...");
         Some(regional::ping_regions().await)
     } else {
         None
@@ -534,8 +423,6 @@ async fn main() {
 
     let summary = verdict::analyze(&result, bufferbloat.as_ref());
 
-    spinner.finish_and_clear();
-
     let started_at = test_start.format("%Y-%m-%d %H:%M:%S").to_string();
     let test_duration = test_start_instant.elapsed().as_secs_f64().round() as u64;
 
@@ -548,7 +435,7 @@ async fn main() {
         0
     };
 
-    if cli.output == "json" {
+    if json {
         let output = serde_json::json!({
             "info": info,
             "dns_ms": dns_ms,
@@ -569,22 +456,16 @@ async fn main() {
         std::process::exit(exit_code);
     }
 
-    // shortcut: below ~40 columns the prefix and bar alone wrap, leaving fragments; fine for real terminals.
-    if console_shown {
-        eprint!("\x1b[{bar_lines}A\x1b[J\x1b[?25h");
+    let mut view = live.finish();
+    view.regions = regions;
+    view.summary = Some(summary);
+    view.started_at = started_at;
+    view.duration_s = test_duration;
+    view.total_bytes = speed_bytes;
+    let width = console::Term::stdout().size().1 as usize;
+    for line in view.frame(console::colors_enabled(), width, None) {
+        println!("{line}");
     }
-
-    output::render(
-        &info,
-        dns_ms,
-        &result,
-        bufferbloat.as_ref(),
-        regions.as_deref(),
-        &summary,
-        cli.verbose,
-        &started_at,
-        test_duration,
-    );
 
     std::process::exit(exit_code);
 }
@@ -592,8 +473,6 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // --- make_progress_bar ---
 
     #[test]
     fn parse_duration_bounds() {
@@ -624,114 +503,17 @@ mod tests {
     }
 
     #[test]
-    fn make_progress_bar_has_length_1000() {
-        let pb = make_progress_bar("  Test —");
-        assert_eq!(pb.length(), Some(1000));
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 
     #[test]
-    fn make_progress_bar_initial_position_is_zero() {
-        let pb = make_progress_bar("  Test —");
-        assert_eq!(pb.position(), 0);
-    }
-
-    #[test]
-    fn make_progress_bar_empty_prefix_does_not_panic() {
-        let pb = make_progress_bar("");
-        assert_eq!(pb.length(), Some(1000));
-    }
-
-    #[test]
-    fn make_progress_bar_long_prefix_does_not_panic() {
-        let prefix = "A".repeat(80);
-        let pb = make_progress_bar(&prefix);
-        assert_eq!(pb.length(), Some(1000));
-    }
-
-    // --- speed_progress_cb ---
-
-    #[test]
-    fn speed_progress_cb_sets_position_proportionally() {
-        let pb = indicatif::ProgressBar::new(1000);
-        let cb = speed_progress_cb(pb.clone(), 10.0);
-        // 1 second into a 10-second duration → position = 100
-        cb(1_000_000, 1.0);
-        assert_eq!(pb.position(), 100);
-    }
-
-    #[test]
-    fn speed_progress_cb_position_clamped_to_1000_when_over_duration() {
-        let pb = indicatif::ProgressBar::new(1000);
-        let cb = speed_progress_cb(pb.clone(), 5.0);
-        // elapsed > duration: clamp to 1.0 → position = 1000
-        cb(5_000_000, 10.0);
-        assert_eq!(pb.position(), 1000);
-    }
-
-    #[test]
-    fn speed_progress_cb_zero_elapsed_does_not_set_message() {
-        let pb = indicatif::ProgressBar::new(1000);
-        let cb = speed_progress_cb(pb.clone(), 10.0);
-        // elapsed == 0 → position set to 0, but message not updated
-        cb(0, 0.0);
-        assert_eq!(pb.position(), 0);
-    }
-
-    #[test]
-    fn speed_progress_cb_half_duration_gives_position_500() {
-        let pb = indicatif::ProgressBar::new(1000);
-        let cb = speed_progress_cb(pb.clone(), 20.0);
-        // 10s / 20s = 0.5 → 500
-        cb(0, 10.0);
-        assert_eq!(pb.position(), 500);
-    }
-
-    #[test]
-    fn speed_progress_cb_returns_callable_closure() {
-        let pb = indicatif::ProgressBar::new(1000);
-        let cb = speed_progress_cb(pb.clone(), 10.0);
-        // Should be callable multiple times without panicking
-        cb(0, 0.0);
-        cb(1_000_000, 1.0);
-        cb(5_000_000, 5.0);
-        cb(10_000_000, 10.0);
-    }
-
-    // --- make_spinner ---
-
-    #[test]
-    fn speed_color_tiers() {
-        assert_eq!(speed_color(100.0, 100.0), "green");
-        assert_eq!(speed_color(90.0, 100.0), "green");
-        assert_eq!(speed_color(80.0, 100.0), "yellow");
-        assert_eq!(speed_color(50.0, 100.0), "red");
-    }
-
-    #[test]
-    fn speed_progress_cb_survives_shrinking_bytes() {
-        let pb = indicatif::ProgressBar::new(1000);
-        let cb = speed_progress_cb(pb.clone(), 10.0);
-        cb(5_000_000, 5.0);
-        cb(1_000_000, 6.0);
-    }
-
-    #[test]
-    fn make_spinner_creates_spinner_bar() {
-        let s = make_spinner();
-        // A spinner created with new_spinner() has no fixed length
-        s.finish_and_clear();
-    }
-
-    #[test]
-    fn make_spinner_can_set_and_finish() {
-        let s = make_spinner();
-        s.set_message("Testing...");
-        s.finish_and_clear();
-    }
-
-    #[test]
-    fn make_spinner_does_not_panic() {
-        let _s = make_spinner();
-        // Drop without finishing — should not panic
+    fn combined_conflicts_with_quick() {
+        let err = Cli::try_parse_from(["tracerate", "--quick", "--combined"])
+            .err()
+            .expect("must be rejected");
+        // The documented exit code for invalid arguments.
+        assert_eq!(err.exit_code(), 2);
     }
 }

@@ -12,7 +12,7 @@ pub struct IpInfoResponse {
     pub org: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct InfoResult {
     pub ip: Option<String>,
     pub isp: Option<String>,

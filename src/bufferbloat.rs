@@ -1,6 +1,6 @@
 use crate::util;
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct BufferbloatResult {
     pub idle_ms: f64,
     /// p90 latency across both directions under load.

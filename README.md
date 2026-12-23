@@ -7,6 +7,28 @@
 
 A no-nonsense CLI internet speed tester, written in Rust. Ported from [tracerate](https://github.com/rushil-b-patel/tracerate) by rushil-b-patel.
 
+```text
+  tracerate 1.6.0
+
+  Example Telecom · AS64500
+  Bengaluru, IN → Cloudflare BLR (Bangalore) · 203.0.113.7
+
+  ↓ Download                           ↑ Upload
+  353.1 Mbps                           510.8 Mbps
+  ▂▂▇▇▃▃▅▃▃▆▆▅▅▆▆▆▅▅▂▂█▆▆▅▅▅▅▆▅▅▃▃▅        ██   ▄▄▂▂▂▂▂▃▃   ▂▂  ▁▁   ▂▂
+  █████████████████████████████████    ██▅▅██▇▆▆███████████▇██████▄▇▇██▄
+  252.6 MB · 6.0s                      365.4 MB · 6.0s
+
+  Ping            9.8 ms   jitter 1.6 ms · 0% conn. fail · DNS 14.0 ms
+  Under load     86.7 ms   +78.6 ms vs idle · ↓ 83.2 ms · ↑ 93.1 ms
+  Bufferbloat          C   noticeable lag under load
+
+  ✔ Connection looks healthy.
+    Bufferbloat grade: C
+```
+
+The report updates in place while the tests run, then stays in your scrollback. The live view is drawn on stderr and the final report goes to stdout, so `tracerate > report.txt` saves plain text.
+
 ## What it measures
 
 - Download / upload speed (Mbps, auto-scales to Gbps)
@@ -26,7 +48,7 @@ A no-nonsense CLI internet speed tester, written in Rust. Ported from [tracerate
 | `tracerate --duration 30`      | Max download/upload duration in seconds, 1-300; stops early once speed is stable (default: 30)               |
 | `tracerate --streams 8`        | Parallel streams for download/upload, 1-32 (default: 16)                                                     |
 | `tracerate --output json`      | Machine-readable JSON output                                                                                 |
-| `tracerate --verbose`          | Verbose output: server IP, streams, ping low/high, test durations                                            |
+| `tracerate --verbose`          | Also show the test server, streams and ping range                                                            |
 | `tracerate --fixed-duration`   | Always run the full --duration (no early stop once speed is stable)                                          |
 | `tracerate --max-data 50`      | Stop speed tests after about 50 MB, for metered connections (uses at most 4 streams)                         |
 | `tracerate -4` / `-6`          | Use IPv4 only / IPv6 only                                                                                    |
