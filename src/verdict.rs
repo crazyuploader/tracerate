@@ -8,7 +8,7 @@ const DEGRADED_SUMMARY: &str = "Connection works, with some weak spots.";
 const STALLED_PCT: f64 = 5.0;
 const LOW_BANDWIDTH_SUMMARY: &str = "Low bandwidth, ISP speed is the bottleneck.";
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct VerdictResult {
     pub summary: String,
     /// One of "healthy", "degraded", "low_bandwidth", "problem" — drives the verdict
@@ -227,6 +227,7 @@ mod tests {
             download_loaded_ms: None,
             upload_loaded_ms: None,
             samples: 50,
+            upload_is_worse: false,
             loaded_jitter_ms: 0.0,
             stalled_pct: 0.0,
             server_stalled_pct: 0.0,

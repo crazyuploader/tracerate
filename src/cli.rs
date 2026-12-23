@@ -72,7 +72,7 @@ pub struct Cli {
     #[arg(short = '6', long, help_heading = "Network")]
     pub ipv6: bool,
 
-    /// Download URL with a {bytes} placeholder; its host is also used for ping and DNS
+    /// Download URL with a {bytes} placeholder; its host is also pinged
     #[arg(
         long,
         value_name = "URL",

@@ -43,7 +43,7 @@ const UPLOAD_PIECE_BYTES: usize = 64 * 1024;
 pub static IP_FAMILY: OnceLock<IpAddr> = OnceLock::new();
 
 /// True when `addr` matches the forced IP family, or no family is forced.
-fn family_ok(addr: &SocketAddr) -> bool {
+pub fn family_ok(addr: &SocketAddr) -> bool {
     IP_FAMILY
         .get()
         .is_none_or(|f| f.is_ipv4() == addr.is_ipv4())
@@ -310,7 +310,7 @@ pub struct Targets {
 }
 
 /// TCP connect times in milliseconds to each of the [`Targets`], in the order
-/// sent. A connect without an answer counts as taking `CONNECT_TIMEOUT`.
+/// sent. A connect without an answer counts with the time waited for it.
 #[derive(Clone, Debug, Default)]
 pub struct Loaded {
     pub server: Vec<f64>,
@@ -402,33 +402,77 @@ fn floor_mbps(marks: &[(f64, u64)]) -> Option<f64> {
     (speeds.len() >= MIN_FLOOR_SPEEDS).then(|| util::round2(util::percentile(&speeds, 20.0)))
 }
 
+/// One latency probe. `ms` is `None` until it is answered.
+#[derive(Clone, Copy)]
+struct Probe {
+    which: usize,
+    sent: Instant,
+    ms: Option<f64>,
+}
+
+type Probes = Arc<Mutex<Vec<Option<Probe>>>>;
+
 /// Pings every target until dropped. Probes start on schedule, not after the
 /// last one returns: waiting out each stall would skip the very moments that
 /// are slow. Dropping the set aborts the probes in it.
-async fn sample_latency(targets: Targets, found: Arc<Mutex<Vec<(usize, u32, f64)>>>) {
+async fn sample_latency(targets: Targets, probes: Probes) {
     let addresses = [targets.server, targets.control, targets.router];
-    let mut probes = task::JoinSet::new();
-    let mut round = 0u32;
+    let mut running = task::JoinSet::new();
     loop {
         for (which, addr) in addresses.iter().enumerate() {
             let Some(addr) = *addr else { continue };
-            let found = found.clone();
-            probes.spawn(async move {
+            let list = probes.clone();
+            let index = {
+                let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+                list.push(Some(Probe {
+                    which,
+                    sent: Instant::now(),
+                    ms: None,
+                }));
+                list.len() - 1
+            };
+            running.spawn(async move {
                 let ms = match connect(addr).await {
-                    Connect::Open(ms) => ms,
-                    Connect::TimedOut => CONNECT_TIMEOUT.as_secs_f64() * 1000.0,
+                    Connect::Open(ms) => Some(ms),
+                    Connect::TimedOut => Some(CONNECT_TIMEOUT.as_secs_f64() * 1000.0),
                     // Only the router may be on a port that refuses.
-                    Connect::Refused(ms) if which == 2 => ms,
-                    Connect::Refused(_) | Connect::Unreachable => return,
+                    Connect::Refused(ms) if which == 2 => Some(ms),
+                    Connect::Refused(_) | Connect::Unreachable => None,
                 };
-                let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
-                found.push((which, round, ms));
+                let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+                // `get_mut`: the list is taken away when the window ends.
+                if let Some(probe) = list.get_mut(index) {
+                    *probe = ms.and_then(|ms| probe.map(|p| Probe { ms: Some(ms), ..p }));
+                }
             });
         }
-        while probes.try_join_next().is_some() {}
-        round += 1;
+        while running.try_join_next().is_some() {}
         tokio::time::sleep(PROBE_INTERVAL).await;
     }
+}
+
+/// The latencies of target `which`, in the order sent, for a window that ended
+/// at `end`.
+///
+/// Near the end, quick probes are back and slow ones are not, so counting only
+/// answers would hide stalls. Probes sent in the last `SYN_RETRY_MS` are
+/// therefore left out, whatever became of them, and an older one still waiting
+/// counts with its age. Windows too short for that keep every answer; they are
+/// not graded.
+fn latencies(probes: &[Option<Probe>], which: usize, end: Instant, window_s: f64) -> Vec<f64> {
+    let settled = window_s * 1000.0 >= 2.0 * SYN_RETRY_MS;
+    probes
+        .iter()
+        .flatten()
+        .filter(|p| p.which == which)
+        .filter_map(|p| {
+            let age = end.saturating_duration_since(p.sent).as_secs_f64() * 1000.0;
+            match settled {
+                true => (age >= SYN_RETRY_MS).then(|| p.ms.unwrap_or(age)),
+                false => p.ms,
+            }
+        })
+        .collect()
 }
 
 /// True when the last `STABLE_SAMPLES` speed samples sit within `STABLE_SPREAD` of each other.
@@ -472,8 +516,8 @@ async fn measure_window(
     measure_start.store(1, Ordering::Relaxed);
 
     // Latency under load: ping while the transfer saturates the link.
-    let found = Arc::new(Mutex::new(Vec::new()));
-    let sampler = task::spawn(sample_latency(w.targets, found.clone()));
+    let probes = Probes::default();
+    let sampler = task::spawn(sample_latency(w.targets, probes.clone()));
 
     let end_at = start_instant + std::time::Duration::from_secs_f64(w.duration_s);
     let mut speeds = Vec::new();
@@ -514,12 +558,9 @@ async fn measure_window(
     let elapsed = start_instant.elapsed().as_secs_f64();
     let bytes = total_bytes.load(Ordering::Relaxed);
     let warmup_bytes = warmup_bytes.load(Ordering::Relaxed);
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
-    found.sort_by_key(|(_, round, _)| *round);
-    let series = |which| {
-        let of = found.iter().filter(|(w, _, _)| *w == which);
-        of.map(|(_, _, ms)| *ms).collect()
-    };
+    let probes = std::mem::take(&mut *probes.lock().unwrap_or_else(|e| e.into_inner()));
+    let ended = Instant::now();
+    let series = |which| latencies(&probes, which, ended, elapsed);
     let loaded = Loaded {
         server: series(0),
         control: series(1),
@@ -891,6 +932,34 @@ mod tests {
             .collect();
         assert_eq!(floor_mbps(&marks), Some(80.0));
         assert_eq!(floor_mbps(&marks[..12]), None);
+    }
+
+    // --- latencies ---
+
+    #[test]
+    fn stalls_at_the_end_of_a_window_are_not_lost() {
+        let start = Instant::now();
+        let at = |s: f64| start + std::time::Duration::from_secs_f64(s);
+        // Ten a second for five seconds; from 3.5 s on nothing comes back.
+        let probes: Vec<_> = (0..50)
+            .map(|i| {
+                let sent = i as f64 * 0.1;
+                let ms = (sent < 3.45).then_some(20.0);
+                Some(Probe {
+                    which: 0,
+                    sent: at(sent),
+                    ms,
+                })
+            })
+            .collect();
+        let seen = latencies(&probes, 0, at(5.0), 5.0);
+        let waiting = seen.iter().filter(|ms| **ms >= SYN_RETRY_MS).count();
+        assert_eq!(seen.len() - waiting, 35);
+        assert!((5..=6).contains(&waiting), "{waiting}");
+        assert_eq!(split_stalls(&seen).1, waiting);
+        // Other targets are kept apart, and short windows keep their answers.
+        assert!(latencies(&probes, 1, at(5.0), 5.0).is_empty());
+        assert_eq!(latencies(&probes[..5], 0, at(0.5), 0.5), [20.0; 5]);
     }
 
     // --- Ping::from_samples ---

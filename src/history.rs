@@ -1,6 +1,6 @@
 //! Past runs, one JSON object per line in a file under the user's state directory.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Timelike};
@@ -28,7 +28,7 @@ pub struct Run {
 }
 
 impl Run {
-    /// True when both runs measured the same thing over the same network.
+    /// True when both runs measured the same thing through the same provider.
     fn comparable(&self, other: &Self) -> bool {
         let key = |r: &Self| {
             (
@@ -84,14 +84,23 @@ pub fn append(path: &Path, run: &Run) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut line = serde_json::to_string(run)?;
-    line.push('\n');
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).append(true);
+    // When and where someone is online is nobody else's business.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+
+    // A write cut short leaves no newline. Without one, this run would join the
+    // damaged line and be lost with it.
+    let mut last = *b"\n";
+    if file.seek(SeekFrom::End(0))? > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let start = if last == *b"\n" { "" } else { "\n" };
     // One write in append mode, so runs ending together do not mix lines.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(line.as_bytes())
+    file.write_all(format!("{start}{}\n", serde_json::to_string(run)?).as_bytes())
 }
 
 /// Runs behind "usual", and the fewest that make one.
@@ -128,7 +137,7 @@ const MIN_BLOCKS: usize = 3;
 /// A block this far below the median is worth naming.
 const SLOW_BLOCK_RATIO: f64 = 0.85;
 
-/// How the runs of one kind, on one network, developed.
+/// How the runs of one kind, through one provider, developed.
 #[derive(Debug, PartialEq)]
 pub struct Trend {
     /// Download speeds, oldest first.
@@ -254,10 +263,16 @@ mod tests {
             .append(true)
             .open(&file)
             .unwrap()
-            .write_all(b"{\"at\": \"cut sh\n\xff\xfe\n")
+            .write_all(b"\xff\xfe\n{\"at\": \"cut sh")
             .unwrap();
         append(&file, &b).unwrap();
         let loaded = load(&file).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(loaded, [a, b]);
     }
