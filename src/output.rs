@@ -520,7 +520,9 @@ fn region_lines(p: Paint, regions: &[RegionResult], width: usize) -> Vec<String>
         a.ms.unwrap_or(f64::INFINITY)
             .total_cmp(&b.ms.unwrap_or(f64::INFINITY))
     });
-    let scale = regions.iter().filter_map(|r| r.ms).fold(200.0, f64::max);
+    // Capped, so one stalled region does not flatten every other bar.
+    let slowest = regions.iter().filter_map(|r| r.ms).fold(0.0, f64::max);
+    let scale = slowest.clamp(200.0, 400.0);
 
     let column = (MAX_WIDTH - GAP) / 2;
     let columns = if width >= MAX_WIDTH { 2 } else { 1 };
@@ -888,6 +890,19 @@ mod tests {
         for line in narrow {
             assert!(console::measure_text_width(&line) <= 45, "{line}");
         }
+    }
+
+    #[test]
+    fn one_stalled_region_does_not_flatten_the_rest() {
+        let region = |ms| RegionResult {
+            code: "ZA".into(),
+            city: "Johannesburg (Africa)".into(),
+            host: String::new(),
+            ms: Some(ms),
+        };
+        let lines = region_lines(Paint { color: false }, &[region(200.0), region(2303.0)], 40);
+        let filled = |line: &str| line.matches('━').count();
+        assert_eq!((filled(&lines[1]), filled(&lines[2])), (5, 9));
     }
 
     #[test]
