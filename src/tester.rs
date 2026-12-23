@@ -148,6 +148,7 @@ pub async fn ping(host: &str, port: u16, attempts: usize) -> Ping {
 }
 
 /// Result of [`ping`]. Times are milliseconds rounded to two decimals.
+#[derive(Clone)]
 pub struct Ping {
     /// Address the host resolved to and was pinged at.
     pub ip: Option<std::net::IpAddr>,
