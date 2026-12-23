@@ -83,8 +83,8 @@ jobs:
 
   build-macos:
     macos:
-      xcode: "16.2.0"
-    resource_class: macos.m1.medium.gen1
+      xcode: "27.1.0"
+    resource_class: m4pro.medium
     steps:
       - checkout
       - install-rust
