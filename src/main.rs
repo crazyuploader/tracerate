@@ -35,7 +35,7 @@ struct Cli {
     #[arg(long, conflicts_with = "quick", help_heading = "Test")]
     combined: bool,
 
-    /// Longest each speed test may run, 1-300 [default: 30, or 10 with --quick]
+    /// Longest each speed test may run, 1-300 [default: 15, or 10 with --quick or --combined]
     #[arg(
         long,
         value_name = "SECS",
@@ -45,7 +45,7 @@ struct Cli {
     )]
     duration: Option<f64>,
 
-    /// Run the full --duration, even once the speed is stable
+    /// Run the full --duration; never stop early
     #[arg(long, help_heading = "Test")]
     fixed_duration: bool,
 
@@ -226,7 +226,9 @@ async fn main() {
         let _ = tester::IP_FAMILY.set(family);
     }
 
-    let duration_s = cli.duration.unwrap_or(if cli.quick { 10.0 } else { 30.0 });
+    // --combined always runs its full time, so it gets the shorter default too.
+    let short = cli.quick || cli.combined;
+    let duration_s = cli.duration.unwrap_or(if short { 10.0 } else { 15.0 });
     let test_upload = !cli.quick;
     let test_regions = !cli.quick;
     let test_combined = cli.combined;

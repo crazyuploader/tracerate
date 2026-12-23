@@ -214,7 +214,7 @@ pub struct Transfer {
 pub struct Window {
     /// Longest the measurement may run, in seconds.
     pub duration_s: f64,
-    /// End early once the running average speed settles.
+    /// End early once the running average speed settles or enough data has moved.
     pub stable_stop: bool,
     /// End once warm-up plus measured bytes reach this many bytes.
     pub max_bytes: Option<u64>,
@@ -234,8 +234,11 @@ const MIN_WINDOW_S: f64 = 0.1;
 /// Share of `max_bytes` the warm-up may use; the rest is left for measuring.
 const CAP_WARMUP_SHARE: f64 = 0.25;
 
-/// A stable stop never ends a measurement before this many seconds.
-const STABLE_MIN_S: f64 = 8.0;
+/// An early stop never ends a measurement before this many seconds.
+const STABLE_MIN_S: f64 = 5.0;
+/// Past `STABLE_MIN_S`, this much data settles the speed by itself. Without it
+/// a fast link that never holds steady would move gigabytes.
+const ENOUGH_BYTES: u64 = 200 * 1024 * 1024;
 /// Number of one-second samples of the running average that must agree.
 const STABLE_SAMPLES: usize = 4;
 /// Largest spread between those samples, as a fraction of the highest one.
@@ -319,7 +322,7 @@ async fn measure_window(
         }
         if w.stable_stop && elapsed >= (avgs.len() + 1) as f64 {
             avgs.push(util::bytes_to_mbps(bytes, elapsed));
-            if elapsed >= STABLE_MIN_S && is_stable(&avgs) {
+            if elapsed >= STABLE_MIN_S && (bytes >= ENOUGH_BYTES || is_stable(&avgs)) {
                 break;
             }
         }
