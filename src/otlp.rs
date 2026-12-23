@@ -192,7 +192,7 @@ impl Exporter {
                     ("region.city", r.city.as_str()),
                     ("region.country", r.code.as_str()),
                 ];
-                Some(point(r.ms?, &place))
+                r.ms.map(|ms| point(ms, &place))
             })
             .collect();
         if !regions.is_empty() {

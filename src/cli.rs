@@ -222,7 +222,7 @@ fn parse_http_url(s: &str) -> Result<String, String> {
 /// Empty for a bare `--otlp`: the environment names the endpoint then.
 fn parse_otlp_url(s: &str) -> Result<String, String> {
     if s.is_empty() {
-        return Ok(String::new());
+        return Ok(String::default());
     }
     parse_http_url(s)
 }

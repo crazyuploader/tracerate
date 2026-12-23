@@ -200,8 +200,8 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
         v.info = Some(info.clone());
         v.ping = Some(ping.clone());
         v.dns = Some(dns.clone());
-        v.families = families.clone();
-        v.router = router.clone();
+        v.families.clone_from(&families);
+        v.router.clone_from(&router);
         // The server is always Cloudflare unless a custom URL says otherwise.
         if opts.verbose || server_host != tester::SERVER.host {
             let ip = ping.ip.map_or("unresolved".into(), |ip| ip.to_string());
@@ -306,12 +306,12 @@ pub async fn run(opts: &Options, live: &Arc<Live>) -> Outcome {
     }
 
     live.update(|v| {
-        v.router = router.clone();
+        v.router.clone_from(&router);
         v.download.finish(&download);
         if let (Some(lane), Some(ul)) = (upload_lane(v), &upload) {
             lane.finish(ul);
         }
-        v.bufferbloat = bufferbloat.clone();
+        v.bufferbloat.clone_from(&bufferbloat);
         v.status = "Pinging regions around the world";
     });
 
