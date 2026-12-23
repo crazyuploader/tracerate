@@ -48,7 +48,7 @@ The report updates in place while the tests run, then stays in your scrollback. 
 | `tracerate --combined`         | Run download and upload simultaneously instead of one after the other                                        |
 | `tracerate --duration 30`      | Max download/upload duration in seconds, 1-300 (default: 15, or 10 with `--quick` or `--combined`)           |
 | `tracerate --streams 8`        | Parallel streams for download/upload, 1-32 (default: 16)                                                     |
-| `tracerate --output json`      | Machine-readable JSON output                                                                                 |
+| `tracerate --json`             | Machine-readable JSON output (same as `--output json`)                                                       |
 | `tracerate --verbose`          | Also show the test server, streams and ping range                                                            |
 | `tracerate --fixed-duration`   | Always run the full --duration; never stop early                                                             |
 | `tracerate --max-data 50`      | Stop speed tests after about 50 MB, for metered connections (uses at most 4 streams)                         |
@@ -58,6 +58,7 @@ The report updates in place while the tests run, then stays in your scrollback. 
 | `tracerate --no-color`         | Disable colored output (`NO_COLOR` is also respected)                                                        |
 | `tracerate --no-save`          | Leave this run out of the history                                                                            |
 | `tracerate history`            | List past runs (`-n 50` for more, `--json` for machine-readable)                                             |
+| `tracerate completions SHELL`  | Print a completion script for `bash`, `zsh`, `fish`, `elvish` or `powershell`                                |
 
 Each speed test stops early, after 5 seconds or more, once the speed is stable or 200 MB have moved. On a fast link a full test still uses several hundred MB; use `--max-data` or `--quick` to use less.
 
@@ -79,6 +80,14 @@ brew install --cask tracerate
 ### Prebuilt binaries
 
 Download archives for Linux (AMD64/ARM64), macOS (Intel/ARM64), and Windows (AMD64) from the [releases page](https://github.com/crazyuploader/tracerate/releases).
+
+### Shell completions
+
+```sh
+tracerate completions zsh > "${fpath[1]}/_tracerate"                                # zsh
+tracerate completions bash > ~/.local/share/bash-completion/completions/tracerate   # bash
+tracerate completions fish > ~/.config/fish/completions/tracerate.fish              # fish
+```
 
 ## Build from source
 
