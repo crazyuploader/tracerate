@@ -7,6 +7,7 @@
 use console::Style;
 
 use crate::bufferbloat::BufferbloatResult;
+use crate::history::Run;
 use crate::info::InfoResult;
 use crate::regional::RegionResult;
 use crate::tester::{Ping, Transfer};
@@ -49,6 +50,8 @@ pub struct View {
     /// Test server, its address and streams; empty when not worth showing.
     pub server: Vec<String>,
     pub verbose: bool,
+    /// Difference from the last comparable run; empty when there is none.
+    pub changes: Vec<String>,
     pub started_at: String,
     pub duration_s: u64,
     pub total_bytes: u64,
@@ -325,7 +328,10 @@ impl View {
                     format!("{} used", fmt_data(self.total_bytes)),
                 ]
                 .map(|s| p.dim(&s));
-                blocks.push(wrap(p, &run, width));
+                let changes: Vec<String> = self.changes.iter().map(|s| p.dim(s)).collect();
+                let mut footer = wrap(p, &changes, width);
+                footer.extend(wrap(p, &run, width));
+                blocks.push(footer);
             }
             None => {
                 let mark = match tick {
@@ -562,6 +568,87 @@ fn region_cell(p: Paint, r: &RegionResult, scale: f64, width: usize) -> String {
     format!("{name} {bar}{} {value}", p.dim(&track))
 }
 
+/// Saved runs as a table, newest last. Columns that do not fit are left out.
+pub fn history_lines(
+    runs: &[Run],
+    total: usize,
+    path: &str,
+    color: bool,
+    term_width: usize,
+) -> Vec<String> {
+    let p = Paint { color };
+    let mut out = vec![String::new()];
+    if runs.is_empty() {
+        out.push(format!("{MARGIN}No saved runs yet. Each test adds one."));
+        out.push(String::new());
+        return out;
+    }
+
+    let ms = |v: Option<f64>| v.map_or("—".to_string(), fmt_ms);
+    let speed = |v: Option<f64>| match v {
+        Some(v) if v > 0.0 => {
+            let (value, unit) = split_speed(v);
+            format!("{value} {unit}")
+        }
+        Some(_) => "failed".to_string(),
+        None => "—".to_string(),
+    };
+    let mut rows = vec![
+        ["", "↓ Download", "↑ Upload", "Ping", "Under load", "Grade"]
+            .map(str::to_string)
+            .to_vec(),
+    ];
+    rows.extend(runs.iter().map(|r| {
+        vec![
+            r.local_time()
+                .map_or(r.at.clone(), |t| t.format("%Y-%m-%d %H:%M").to_string()),
+            speed(Some(r.download_mbps)),
+            speed(r.upload_mbps),
+            ms(r.ping_ms),
+            ms(r.loaded_ms),
+            r.grade.clone().unwrap_or("—".into()),
+        ]
+    }));
+
+    const WIDTHS: [usize; 6] = [16, 12, 12, 11, 12, 7];
+    let room = term_width.saturating_sub(MARGIN.len());
+    let shown = (1..=WIDTHS.len())
+        .rev()
+        .find(|n| WIDTHS[..*n].iter().sum::<usize>() <= room)
+        .unwrap_or(1);
+
+    out.push(format!(
+        "{MARGIN}{} {}",
+        p.bold("History"),
+        p.dim(&format!("last {} of {total}", runs.len()))
+    ));
+    out.push(String::new());
+    for (i, row) in rows.iter().enumerate() {
+        let mut line = MARGIN.to_string();
+        for (c, cell) in row.iter().take(shown).enumerate() {
+            let align = if c == 0 {
+                console::Alignment::Left
+            } else {
+                console::Alignment::Right
+            };
+            let cell = console::pad_str(cell, WIDTHS[c], align, None);
+            let speed = c == 1 || c == 2;
+            line.push_str(&match (i, c) {
+                (0, 1) => p.with(&Style::new().cyan(), &cell),
+                (0, 2) => p.with(&Style::new().magenta(), &cell),
+                _ if i > 0 && speed => p.bold(&cell),
+                _ if i > 0 && c > 0 => cell.into_owned(),
+                _ => p.dim(&cell),
+            });
+        }
+        out.push(line);
+    }
+    out.push(String::new());
+    out.push(format!("{MARGIN}{}", p.dim(path)));
+    out.push(String::new());
+    out
+}
+
 /// The diagnosis, then the measurements behind it.
 fn verdict_lines(p: Paint, v: &VerdictResult, width: usize) -> Vec<String> {
     let mark = match v.status.as_str() {
@@ -642,6 +729,7 @@ mod tests {
                 issues: vec!["Bufferbloat grade: C".into()],
             }),
             verbose: true,
+            changes: vec!["vs 2h ago".into(), "↓ +12%".into()],
             started_at: "2026-12-23 13:21:24".into(),
             duration_s: 21,
             total_bytes: 64_000_000,
@@ -663,6 +751,7 @@ mod tests {
             "timeout",
             "⚠ Works well when idle.",
             "Bufferbloat grade: C",
+            "vs 2h ago · ↓ +12%",
             "13:21:24 · 21s · 61.0 MB used",
         ] {
             assert!(text.contains(want), "missing {want:?} in:\n{text}");
@@ -771,6 +860,34 @@ mod tests {
         assert_eq!(top, "  █");
         assert_eq!(bottom, "▁██");
         assert_eq!(graph(&[0.0, 0.0], 2), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn history_table_drops_columns_that_do_not_fit() {
+        let run = Run {
+            at: "2026-12-23T12:00:00+05:30".into(),
+            mode: "quick".into(),
+            server: String::new(),
+            ip_family: None,
+            max_data_mb: None,
+            asn: None,
+            isp: None,
+            download_mbps: 1234.0,
+            upload_mbps: None,
+            ping_ms: Some(9.8),
+            loaded_ms: Some(88.3),
+            grade: Some("C".into()),
+        };
+        let runs = [run];
+        let wide = history_lines(&runs, 7, "/x", false, 80).join("\n");
+        for want in ["last 1 of 7", "1.23 Gbps", "—", "88.3 ms", "Grade"] {
+            assert!(wide.contains(want), "missing {want:?} in:\n{wide}");
+        }
+        let narrow = history_lines(&runs, 7, "/x", true, 45);
+        assert!(!narrow.join("").contains("Grade"));
+        for line in narrow {
+            assert!(console::measure_text_width(&line) <= 45, "{line}");
+        }
     }
 
     #[test]
