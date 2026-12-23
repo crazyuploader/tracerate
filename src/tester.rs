@@ -467,9 +467,10 @@ fn latencies(probes: &[Option<Probe>], which: usize, end: Instant, window_s: f64
         .filter(|p| p.which == which)
         .filter_map(|p| {
             let age = end.saturating_duration_since(p.sent).as_secs_f64() * 1000.0;
-            match settled {
-                true => (age >= SYN_RETRY_MS).then(|| p.ms.unwrap_or(age)),
-                false => p.ms,
+            if settled {
+                (age >= SYN_RETRY_MS).then(|| p.ms.unwrap_or(age))
+            } else {
+                p.ms
             }
         })
         .collect()
