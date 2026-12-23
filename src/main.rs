@@ -1,4 +1,5 @@
 pub mod bufferbloat;
+pub mod history;
 pub mod info;
 pub mod live;
 pub mod output;
@@ -24,9 +25,13 @@ const HELP_STYLES: Styles = Styles::styled()
     name = "tracerate",
     version,
     about = "A no-nonsense CLI internet speed tester",
-    styles = HELP_STYLES
+    styles = HELP_STYLES,
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Download only, 10 seconds, no regional latency
     #[arg(long, help_heading = "Test")]
     quick: bool,
@@ -113,8 +118,71 @@ struct Cli {
     verbose: bool,
 
     /// Disable colored output
-    #[arg(long, help_heading = "Output")]
+    #[arg(long, global = true, help_heading = "Output")]
     no_color: bool,
+
+    /// Leave this run out of the history
+    #[arg(long, help_heading = "Output")]
+    no_save: bool,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// List past runs
+    History {
+        /// How many runs to list
+        #[arg(short = 'n', long, value_name = "N", default_value_t = 20)]
+        limit: usize,
+
+        /// Print the runs as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Runs `tracerate history` and returns the exit code.
+fn show_history(limit: usize, json: bool) -> i32 {
+    let Some(path) = history::path() else {
+        eprintln!("error: no home directory to read the history from");
+        return 1;
+    };
+    let runs = match history::load(&path) {
+        Ok(runs) => runs,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", path.display());
+            return 1;
+        }
+    };
+    let latest = &runs[runs.len().saturating_sub(limit)..];
+    if json {
+        match serde_json::to_string_pretty(latest) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("error: failed to serialize output: {e}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    let width = console::Term::stdout().size().1 as usize;
+    let path = path.display().to_string();
+    for line in output::history_lines(latest, runs.len(), &path, console::colors_enabled(), width) {
+        println!("{line}");
+    }
+    0
+}
+
+/// Saves this run and returns how it differs from the last comparable one.
+/// Problems are reported but never fail the test.
+fn save_run(run: &history::Run) -> Vec<String> {
+    let Some(path) = history::path() else {
+        return Vec::new();
+    };
+    let changes = history::load(&path).map(|past| history::changes(&past, run));
+    if let Err(e) = history::append(&path, run) {
+        eprintln!("warning: cannot save to {}: {e}", path.display());
+    }
+    changes.unwrap_or_default()
 }
 
 /// Exit code when the run finished but the verdict found a problem. Not 2:
@@ -203,6 +271,12 @@ async fn main() {
     if cli.no_color {
         console::set_colors_enabled(false);
         console::set_colors_enabled_stderr(false);
+    }
+
+    if let Some(command) = cli.command {
+        std::process::exit(match command {
+            Command::History { limit, json } => show_history(limit, json),
+        });
     }
 
     // Validated by the clap parsers above, so these cannot fail.
@@ -437,6 +511,32 @@ async fn main() {
         0
     };
 
+    // Before the final report, so a warning is not drawn over by it.
+    let past_run = history::Run {
+        at: test_start.to_rfc3339(),
+        mode: match (cli.quick, cli.combined) {
+            (true, _) => "quick",
+            (_, true) => "combined",
+            _ => "sequential",
+        }
+        .to_string(),
+        server: server_host.clone(),
+        ip_family: result["ip_family"].as_str().map(String::from),
+        max_data_mb: cli.max_data,
+        asn: info.asn.clone(),
+        isp: info.isp.clone(),
+        download_mbps,
+        upload_mbps,
+        ping_ms: ping.avg_ms,
+        loaded_ms: bufferbloat.as_ref().map(|bb| bb.loaded_ms),
+        grade: bufferbloat.as_ref().map(|bb| bb.grade.clone()),
+    };
+    let mut view = live.finish();
+    // A run that measured nothing would only spoil later comparisons.
+    if !cli.no_save && download_mbps > 0.0 {
+        view.changes = save_run(&past_run);
+    }
+
     if json {
         let output = serde_json::json!({
             "info": info,
@@ -458,7 +558,6 @@ async fn main() {
         std::process::exit(exit_code);
     }
 
-    let mut view = live.finish();
     view.regions = regions;
     view.summary = Some(summary);
     view.started_at = started_at;

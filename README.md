@@ -56,10 +56,16 @@ The report updates in place while the tests run, then stays in your scrollback. 
 | `tracerate --download-url URL` | Custom download URL (must contain `{bytes}`); also sets the ping, DNS and latency-under-load host            |
 | `tracerate --upload-url URL`   | Custom upload (POST) URL                                                                                     |
 | `tracerate --no-color`         | Disable colored output (`NO_COLOR` is also respected)                                                        |
+| `tracerate --no-save`          | Leave this run out of the history                                                                            |
+| `tracerate history`            | List past runs (`-n 50` for more, `--json` for machine-readable)                                             |
 
 Each speed test stops early, after 5 seconds or more, once the speed is stable or 200 MB have moved. On a fast link a full test still uses several hundred MB; use `--max-data` or `--quick` to use less.
 
 Exit codes: `0` on success, `1` if the download measured nothing, `2` on invalid arguments, `3` if the test finished but found a problem (packet loss, severe bufferbloat, high latency or jitter; weaker issues still exit `0`), `130` on Ctrl-C.
+
+### History
+
+Each run is added to `~/.local/state/tracerate/history.jsonl` (`$XDG_STATE_HOME` is respected; `%LOCALAPPDATA%` on Windows), and the report shows the change since the last run of the same kind on the same network. Your public IP address is not saved. Use `--no-save` to skip a run, or delete the file to clear the history.
 
 ## Install
 
