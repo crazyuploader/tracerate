@@ -185,7 +185,7 @@ pub async fn resolve_family(host: &str, port: u16) -> Option<SocketAddr> {
 /// Times one TCP connect to `addr`, with a 3 second timeout.
 pub async fn tcp_connect_ms(addr: SocketAddr) -> Option<f64> {
     let start = Instant::now();
-    match tokio::time::timeout(std::time::Duration::from_secs(3), TcpStream::connect(addr)).await {
+    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(_)) => {
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
             Some(elapsed)
@@ -218,9 +218,15 @@ pub struct Window {
     pub stable_stop: bool,
     /// End once warm-up plus measured bytes reach this many bytes.
     pub max_bytes: Option<u64>,
-    /// Address pinged every 200 ms during the window, for latency under load.
+    /// Address pinged every `PROBE_INTERVAL` during the window, for latency under load.
     pub probe: Option<SocketAddr>,
 }
+
+/// Time between latency probes under load.
+const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long one TCP connect may take.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Below this many seconds, a window is too short to give a speed on its own.
 const MIN_WINDOW_S: f64 = 0.1;
@@ -280,11 +286,19 @@ async fn measure_window(
     let sampler = w.probe.map(|addr| {
         let loaded = loaded.clone();
         task::spawn(async move {
+            // Probes start on schedule, not after the last one returns: waiting
+            // out each stall would skip the very moments that are slow. Aborting
+            // this task drops the set, which aborts the probes in it.
+            let mut probes = task::JoinSet::new();
             loop {
-                if let Some(ms) = tcp_connect_ms(addr).await {
-                    loaded.lock().unwrap_or_else(|e| e.into_inner()).push(ms);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let loaded = loaded.clone();
+                probes.spawn(async move {
+                    if let Some(ms) = tcp_connect_ms(addr).await {
+                        loaded.lock().unwrap_or_else(|e| e.into_inner()).push(ms);
+                    }
+                });
+                while probes.try_join_next().is_some() {}
+                tokio::time::sleep(PROBE_INTERVAL).await;
             }
         })
     });

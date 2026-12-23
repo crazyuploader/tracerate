@@ -1,22 +1,28 @@
 use serde_json::Value;
 
 const HEALTHY_SUMMARY: &str = "Connection looks healthy.";
+const LAG_SUMMARY: &str = "Works well when idle, expect lag when the connection is busy.";
+const STALL_SUMMARY: &str = "Works well when idle, drops new connections when busy.";
+const DEGRADED_SUMMARY: &str = "Connection works, with some weak spots.";
+/// Share of stalled connects under load, in percent, worth reporting.
+const STALLED_PCT: f64 = 5.0;
 const LOW_BANDWIDTH_SUMMARY: &str = "Low bandwidth, ISP speed is the bottleneck.";
 
 #[derive(serde::Serialize)]
 pub struct VerdictResult {
     pub summary: String,
-    /// One of "healthy", "low_bandwidth", "problem" — drives the verdict
+    /// One of "healthy", "degraded", "low_bandwidth", "problem" — drives the verdict
     /// line's mark/color in the renderer without matching on prose.
     pub status: String,
     pub issues: Vec<String>,
 }
 
-/// Map a diagnosis summary to its status key; any summary that isn't
-/// explicitly healthy or low-bandwidth is a "problem".
+/// Map a diagnosis summary to its status key; any summary not listed here is
+/// a "problem".
 fn summary_to_status(summary: &str) -> &'static str {
     match summary {
         HEALTHY_SUMMARY => "healthy",
+        LAG_SUMMARY | STALL_SUMMARY | DEGRADED_SUMMARY => "degraded",
         LOW_BANDWIDTH_SUMMARY => "low_bandwidth",
         _ => "problem",
     }
@@ -39,7 +45,7 @@ fn diagnose(
     if loss > 5.0 {
         return "Packet loss detected, connection is unstable.".to_string();
     }
-    if bufferbloat_delta > 200.0 {
+    if bufferbloat_delta >= crate::bufferbloat::SEVERE_DELTA_MS {
         return "Severe bufferbloat, router queue is overloaded.".to_string();
     }
     if ping > 100.0 && download >= 10.0 {
@@ -165,9 +171,9 @@ pub fn analyze(
         .map_or(0.0, |bb| bb.delta_ms);
     let bb_grade = bufferbloat.map_or("?", |bb| bb.grade.as_str());
 
-    let summary = diagnose(download, upload, ping, jitter, loss, delta);
-    let status = summary_to_status(&summary).to_string();
-    let issue_list = issues(
+    let stalled = bufferbloat.map_or(0.0, |bb| bb.stalled_pct);
+
+    let mut issue_list = issues(
         download,
         upload,
         upload_tested,
@@ -176,6 +182,23 @@ pub fn analyze(
         loss,
         bb_grade,
     );
+    if stalled >= STALLED_PCT {
+        issue_list.push(format!("Stalled connections under load: {stalled}%"));
+    }
+
+    let mut summary = diagnose(download, upload, ping, jitter, loss, delta);
+    // "Healthy" above a list of issues contradicts itself.
+    if summary == HEALTHY_SUMMARY && !issue_list.is_empty() {
+        summary = if bb_grade == "C" {
+            LAG_SUMMARY
+        } else if stalled >= STALLED_PCT {
+            STALL_SUMMARY
+        } else {
+            DEGRADED_SUMMARY
+        }
+        .to_string();
+    }
+    let status = summary_to_status(&summary).to_string();
 
     VerdictResult {
         summary,
@@ -199,6 +222,7 @@ mod tests {
             download_loaded_ms: None,
             upload_loaded_ms: None,
             samples: 50,
+            stalled_pct: 0.0,
         }
     }
 
@@ -580,6 +604,37 @@ mod tests {
             "Download failed, could not reach the test server."
         );
         assert_eq!(v.status, "problem");
+    }
+
+    #[test]
+    fn analyze_never_calls_a_connection_with_issues_healthy() {
+        let base = json!({ "download_mbps": 100.0, "upload_mbps": 20.0, "ping_ms": 10.0 });
+        let v = analyze(&base, Some(&make_bb(80.0, "C")));
+        assert_eq!(
+            (v.status.as_str(), v.summary.as_str()),
+            ("degraded", LAG_SUMMARY)
+        );
+
+        let mut bb = make_bb(2.0, "A+");
+        bb.stalled_pct = 13.6;
+        let v = analyze(&base, Some(&bb));
+        assert_eq!(
+            (v.status.as_str(), v.summary.as_str()),
+            ("degraded", STALL_SUMMARY)
+        );
+
+        let slow_up = json!({ "download_mbps": 100.0, "upload_mbps": 5.0, "ping_ms": 10.0 });
+        let v = analyze(&slow_up, None);
+        assert_eq!(
+            (v.status.as_str(), v.summary.as_str()),
+            ("degraded", DEGRADED_SUMMARY)
+        );
+    }
+
+    #[test]
+    fn analyze_grade_d_is_a_problem_from_its_first_millisecond() {
+        let r = json!({ "download_mbps": 100.0, "ping_ms": 10.0 });
+        assert_eq!(analyze(&r, Some(&make_bb(200.0, "D"))).status, "problem");
     }
 
     // Regression: multiple issues can be reported simultaneously

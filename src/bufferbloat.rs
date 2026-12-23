@@ -3,7 +3,7 @@ use crate::util;
 #[derive(Clone, serde::Serialize)]
 pub struct BufferbloatResult {
     pub idle_ms: f64,
-    /// p90 latency across both directions under load.
+    /// p90 latency under load in the worse direction.
     pub loaded_ms: f64,
     pub delta_ms: f64,
     pub grade: String,
@@ -11,12 +11,52 @@ pub struct BufferbloatResult {
     pub download_loaded_ms: Option<f64>,
     /// p90 latency while uploading; `None` when upload was skipped or no sample was taken.
     pub upload_loaded_ms: Option<f64>,
+    /// Share of connects under load whose first packet was dropped, in the
+    /// worse direction, 0.0-100.0. Not part of the latencies above.
+    pub stalled_pct: f64,
     /// Loaded-latency samples behind the grade; below `MIN_GRADED_SAMPLES` the grade is "?".
     pub samples: usize,
 }
 
-/// Fewest loaded samples that get a grade (about 4 s of testing at one ping per 200 ms).
+/// Fewest samples in one direction that get a grade (about 2 s of testing at one ping per 100 ms).
 pub const MIN_GRADED_SAMPLES: usize = 20;
+
+/// Added latency from which bufferbloat counts as severe (grade D or worse).
+pub const SEVERE_DELTA_MS: f64 = 200.0;
+
+/// The kernel resends a lost SYN after 1 s, so a dropped first packet shows up
+/// as a connect that takes at least this long.
+const SYN_RETRY_MS: f64 = 1000.0;
+
+/// Latency under load in one direction.
+struct Direction {
+    p90_ms: f64,
+    samples: usize,
+    stalled_pct: f64,
+}
+
+impl Direction {
+    /// Splits dropped first packets from queueing delay. A connect past
+    /// `SYN_RETRY_MS` is a drop only while the typical one is far quicker;
+    /// when most are that slow, the queue itself is.
+    fn from_samples(samples: &[f64]) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        let quick = percentile(samples, 50.0) < SYN_RETRY_MS / 2.0;
+        let queued: Vec<f64> = samples
+            .iter()
+            .copied()
+            .filter(|ms| !quick || *ms < SYN_RETRY_MS)
+            .collect();
+        let stalled = samples.len() - queued.len();
+        Some(Self {
+            p90_ms: percentile(&queued, 90.0),
+            samples: queued.len(),
+            stalled_pct: stalled as f64 / samples.len() as f64 * 100.0,
+        })
+    }
+}
 
 /// Nearest-rank percentile of a sample list. `pct` is clamped to [0, 100]:
 /// p0 returns the min, p100 the max. Returns 0.0 for an empty list so
@@ -46,7 +86,7 @@ fn grade(delta: f64) -> &'static str {
         "A"
     } else if delta < 60.0 {
         "B"
-    } else if delta < 200.0 {
+    } else if delta < SEVERE_DELTA_MS {
         "C"
     } else if delta < 400.0 {
         "D"
@@ -58,40 +98,42 @@ fn grade(delta: f64) -> &'static str {
 /// Grades bufferbloat from latency samples taken during the speed tests.
 ///
 /// `idle_ms` is the best idle RTT (the minimum, so queueing noise stays out of
-/// the baseline). Loaded latency is the p90 of the samples: robust to a couple
-/// of lucky connects, still the latency a user feels under load. Returns
-/// `None` without an idle baseline or any loaded sample.
-///
-/// TCP-connect sampling has a known limit: a lost SYN is retransmitted by the
-/// kernel after >=1s, so packet loss shows up as inflated latency.
+/// the baseline). Loaded latency is the p90 of a direction's samples: robust to
+/// a couple of lucky connects, still the latency a user feels under load. The
+/// worse direction sets the grade; pooling both would let a good one hide it.
+/// Returns `None` without an idle baseline or any loaded sample.
 pub fn from_samples(
     idle_ms: Option<f64>,
     download: &[f64],
     upload: &[f64],
 ) -> Option<BufferbloatResult> {
     let idle = idle_ms?;
-    let all: Vec<f64> = download.iter().chain(upload).copied().collect();
-    if all.is_empty() {
-        return None;
-    }
-    let p90 = |s: &[f64]| (!s.is_empty()).then(|| util::round2(percentile(s, 90.0)));
-    let loaded = percentile(&all, 90.0);
-    let delta = (loaded - idle).max(0.0);
-    // With few samples, p90 is the worst one: a single 1 s SYN retransmit on a
-    // short test read as Grade F. Report the numbers, but do not grade them.
-    let grade = if all.len() < MIN_GRADED_SAMPLES {
+    let down = Direction::from_samples(download);
+    let up = Direction::from_samples(upload);
+    let both = || [&down, &up].into_iter().flatten();
+
+    // With few samples, p90 is the worst one. Report such numbers, but do not
+    // grade them, and prefer a direction that can be graded.
+    let worse = both().max_by(|a, b| {
+        let graded = |d: &Direction| d.samples >= MIN_GRADED_SAMPLES;
+        (graded(a).cmp(&graded(b))).then(a.p90_ms.total_cmp(&b.p90_ms))
+    })?;
+    let delta = (worse.p90_ms - idle).max(0.0);
+    let grade = if worse.samples < MIN_GRADED_SAMPLES {
         "?"
     } else {
         grade(delta)
     };
+    let stalled = both().map(|d| d.stalled_pct).fold(0.0, f64::max);
     Some(BufferbloatResult {
         idle_ms: util::round2(idle),
-        loaded_ms: util::round2(loaded),
+        loaded_ms: util::round2(worse.p90_ms),
         delta_ms: util::round2(delta),
         grade: grade.to_string(),
-        samples: all.len(),
-        download_loaded_ms: p90(download),
-        upload_loaded_ms: p90(upload),
+        samples: worse.samples,
+        stalled_pct: util::round1(stalled),
+        download_loaded_ms: down.as_ref().map(|d| util::round2(d.p90_ms)),
+        upload_loaded_ms: up.as_ref().map(|d| util::round2(d.p90_ms)),
     })
 }
 
@@ -161,12 +203,43 @@ mod tests {
 
     #[test]
     fn from_samples_too_few_is_ungraded() {
-        // One SYN retransmit among a few samples would otherwise read as Grade F.
-        let mut s = vec![80.0; 11];
-        s.push(1080.0);
-        let r = from_samples(Some(75.0), &s, &[]).unwrap();
+        let r = from_samples(Some(75.0), &[80.0; 12], &[]).unwrap();
         assert_eq!(r.grade, "?");
         assert_eq!(r.samples, 12);
+    }
+
+    #[test]
+    fn worse_direction_sets_the_grade() {
+        // Pooled, the p90 of these would be 30 ms and an A.
+        let r = from_samples(Some(10.0), &[30.0; 300], &[450.0; 30]).unwrap();
+        assert_eq!(r.loaded_ms, 450.0);
+        assert_eq!(r.grade, "F");
+        assert_eq!(r.samples, 30);
+    }
+
+    #[test]
+    fn a_few_slow_samples_do_not_replace_a_gradable_direction() {
+        let r = from_samples(Some(10.0), &[30.0; 50], &[900.0; 3]).unwrap();
+        assert_eq!(r.grade, "A");
+        assert_eq!(r.upload_loaded_ms, Some(900.0));
+    }
+
+    #[test]
+    fn dropped_first_packets_are_stalls_not_queueing() {
+        // Measured on a real uplink: 85 ms of queueing, 1 in 7 SYNs dropped.
+        let mut up = vec![85.0; 102];
+        up.extend([1035.0; 16]);
+        let r = from_samples(Some(10.0), &[80.0; 118], &up).unwrap();
+        assert_eq!(r.upload_loaded_ms, Some(85.0));
+        assert_eq!(r.grade, "C");
+        assert_eq!(r.stalled_pct, 13.6);
+    }
+
+    #[test]
+    fn a_slow_queue_is_not_mistaken_for_stalls() {
+        let r = from_samples(Some(10.0), &[1500.0; 40], &[]).unwrap();
+        assert_eq!(r.grade, "F");
+        assert_eq!(r.stalled_pct, 0.0);
     }
 
     // --- grade boundaries ---

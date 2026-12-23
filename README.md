@@ -20,10 +20,10 @@ A no-nonsense CLI internet speed tester, written in Rust. Ported from [tracerate
   252.6 MB · 6.0s                      365.4 MB · 6.0s
 
   Ping            9.8 ms   jitter 1.6 ms · 0% conn. fail · DNS 14.0 ms
-  Under load     86.7 ms   +78.6 ms vs idle · ↓ 83.2 ms · ↑ 93.1 ms
+  Under load     93.1 ms   +85.0 ms vs idle · ↓ 83.2 ms · ↑ 93.1 ms
   Bufferbloat          C   noticeable lag under load
 
-  ✔ Connection looks healthy.
+  ⚠ Works well when idle, expect lag when the connection is busy.
     Bufferbloat grade: C
 ```
 
@@ -33,7 +33,8 @@ The report updates in place while the tests run, then stays in your scrollback. 
 
 - Download / upload speed (Mbps, auto-scales to Gbps)
 - Ping, jitter, and connection-failure rate
-- Bufferbloat grade (A+ to F)
+- Bufferbloat grade (A+ to F), set by the worse of download and upload
+- Stalled connections under load: new connections whose first packet is dropped
 - DNS resolution time
 - ISP and location detection
 - Regional latency to 18 global servers
@@ -56,7 +57,7 @@ The report updates in place while the tests run, then stays in your scrollback. 
 | `tracerate --upload-url URL`   | Custom upload (POST) URL                                                                                     |
 | `tracerate --no-color`         | Disable colored output (`NO_COLOR` is also respected)                                                        |
 
-Exit codes: `0` on success, `1` if the download measured nothing, `2` on invalid arguments, `3` if the test finished but found a problem (packet loss, severe bufferbloat, high latency or jitter), `130` on Ctrl-C.
+Exit codes: `0` on success, `1` if the download measured nothing, `2` on invalid arguments, `3` if the test finished but found a problem (packet loss, severe bufferbloat, high latency or jitter; weaker issues still exit `0`), `130` on Ctrl-C.
 
 ## Install
 

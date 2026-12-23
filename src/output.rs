@@ -24,8 +24,6 @@ const LABEL_WIDTH: usize = 13;
 const VALUE_WIDTH: usize = 9;
 /// Fits "Johannesburg", the longest city.
 const CITY_WIDTH: usize = 12;
-/// Added latency the verdict calls severe bufferbloat.
-const SEVERE_DELTA_MS: f64 = 200.0;
 /// Seconds of transfer behind each point of the speed graph.
 const SAMPLE_S: f64 = 0.25;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -466,14 +464,11 @@ impl View {
                 // Per-direction p90 under load, like Ookla's per-stage loaded latency.
                 for (arrow, ms) in [("↓", bb.download_loaded_ms), ("↑", bb.upload_loaded_ms)] {
                     if let Some(ms) = ms {
-                        let text = format!("{arrow} {}", fmt_ms(ms));
-                        // The overall p90 can hide one bad direction, so mark it here.
-                        details.push(if ms - bb.idle_ms > SEVERE_DELTA_MS {
-                            p.warn(&text)
-                        } else {
-                            p.dim(&text)
-                        });
+                        details.push(p.dim(&format!("{arrow} {}", fmt_ms(ms))));
                     }
+                }
+                if bb.stalled_pct > 0.0 {
+                    details.push(p.warn(&format!("{}% stalled", bb.stalled_pct)));
                 }
                 let value = p.bold(&fmt_ms(bb.loaded_ms));
                 lines.extend(row(p, "Under load", &value, &details, width));
@@ -571,7 +566,7 @@ fn region_cell(p: Paint, r: &RegionResult, scale: f64, width: usize) -> String {
 fn verdict_lines(p: Paint, v: &VerdictResult, width: usize) -> Vec<String> {
     let mark = match v.status.as_str() {
         "healthy" => p.good("✔"),
-        "low_bandwidth" => p.warn("⚠"),
+        "degraded" | "low_bandwidth" => p.warn("⚠"),
         _ => p.bad("✘"),
     };
     let mut lines = vec![format!("{mark} {}", p.bold(&v.summary))];
@@ -642,8 +637,8 @@ mod tests {
                     .collect(),
             ),
             summary: Some(VerdictResult {
-                summary: "Connection looks healthy.".into(),
-                status: "healthy".into(),
+                summary: "Works well when idle.".into(),
+                status: "degraded".into(),
                 issues: vec!["Bufferbloat grade: C".into()],
             }),
             verbose: true,
@@ -666,7 +661,7 @@ mod tests {
             "low 8.2, high 12.1 ms",
             "noticeable lag under load",
             "timeout",
-            "✔ Connection looks healthy.",
+            "⚠ Works well when idle.",
             "Bufferbloat grade: C",
             "13:21:24 · 21s · 61.0 MB used",
         ] {
