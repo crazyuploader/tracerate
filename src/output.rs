@@ -160,7 +160,7 @@ impl Lane {
                 self.elapsed_s
             ))
         } else {
-            String::new()
+            String::default()
         };
         let floor = match self.floor_mbps {
             Some(mbps) => {
@@ -170,9 +170,10 @@ impl Lane {
                 [long, short]
                     .into_iter()
                     .find(|s| s.chars().count() <= width)
-                    .map_or(String::new(), |s| p.dim(&s))
+                    .map(|s| p.dim(&s))
+                    .unwrap_or_default()
             }
-            None => String::new(),
+            None => String::default(),
         };
         [
             heading,
@@ -195,7 +196,7 @@ struct Paint {
 impl Paint {
     fn with(self, style: &Style, s: &str) -> String {
         if s.is_empty() {
-            return String::new();
+            return String::default();
         }
         style
             .clone()
@@ -271,7 +272,7 @@ fn graph(samples: &[f64], width: usize) -> (String, String) {
     let points = resample(samples, width);
     let peak = points.iter().copied().fold(0.0, f64::max);
     if peak <= 0.0 {
-        return (String::new(), String::new());
+        return (String::default(), String::default());
     }
     points
         .iter()
@@ -372,12 +373,12 @@ impl View {
             }
         }
 
-        let mut out = vec![String::new()];
+        let mut out = vec![String::default()];
         for block in blocks {
             for line in block {
                 out.push(format!("{MARGIN}{line}").trim_end().to_string());
             }
-            out.push(String::new());
+            out.push(String::default());
         }
         out
     }
@@ -385,7 +386,7 @@ impl View {
     fn connection(&self, p: Paint, width: usize) -> Vec<String> {
         let mut lines = match &self.info {
             // Two lines either way, so the frame keeps its height.
-            None => vec![p.dim("Looking up your connection"), String::new()],
+            None => vec![p.dim("Looking up your connection"), String::default()],
             Some(i) => {
                 let isp = p.bold(i.isp.as_deref().unwrap_or("Unknown ISP"));
                 let mut name = vec![isp];
@@ -435,7 +436,7 @@ impl View {
             .collect();
         if self.combined {
             let (value, unit) = split_speed(self.download.mbps + upload.mbps);
-            lines.push(String::new());
+            lines.push(String::default());
             lines.push(format!(
                 "{} {} {}",
                 p.dim("Both at once"),
@@ -450,126 +451,128 @@ impl View {
         let pending = |label| row(p, label, &p.dim("—"), &[], width);
 
         let mut lines = match &self.ping {
-            None => pending("Ping"),
-            Some(ping) => {
-                // None when every ping failed: "failed", not a misleading 0 ms.
-                let value = match ping.avg_ms {
-                    Some(ms) if ms > 80.0 => p.warn(&fmt_ms(ms)),
-                    Some(ms) => p.bold(&fmt_ms(ms)),
-                    None => p.bad("failed"),
-                };
-                let mut details = Vec::new();
-                if let Some(ms) = ping.jitter_ms {
-                    let text = format!("jitter {}", fmt_ms(ms));
-                    details.push(if ms > 20.0 {
-                        p.warn(&text)
-                    } else {
-                        p.dim(&text)
-                    });
-                }
-                let text = format!("{}% loss", ping.loss_pct);
-                details.push(if ping.loss_pct > 0.0 {
-                    p.bad(&text)
-                } else {
-                    p.dim(&text)
-                });
-                if let (true, Some(lo), Some(hi)) = (self.verbose, ping.low_ms, ping.high_ms) {
-                    details.push(p.dim(&format!("low {lo:.1}, high {}", fmt_ms(hi))));
-                }
-                row(p, "Ping", &value, &details, width)
-            }
+            Some(ping) => ping_row(p, ping, self.verbose, width),
+            // Rows that may not apply hold their place until that is known.
+            None => [pending("Ping"), pending("IPv6"), pending("Router")].concat(),
         };
-
-        // Rows that may not apply hold their place until that is known.
-        if self.ping.is_none() {
-            lines.extend(pending("IPv6"));
-            lines.extend(pending("Router"));
+        if let Some(families) = &self.families {
+            lines.extend(ipv6_row(p, families, width));
         }
-        if let Some(f) = &self.families {
-            let (value, note) = match f.ipv6 {
-                Reach::Ok { ms } if f.ipv6_is_slow() => (p.warn(&fmt_ms(ms)), None),
-                Reach::Ok { ms } => (p.bold(&fmt_ms(ms)), None),
-                Reach::Broken => (p.bad("broken"), None),
-                Reach::Unavailable => (p.dim("none"), Some("not offered by this network")),
-            };
-            let v4 = match f.ipv4 {
-                Reach::Ok { ms } => format!("IPv4 {}", fmt_ms(ms)),
-                Reach::Broken => "IPv4 broken".to_string(),
-                Reach::Unavailable => "no IPv4".to_string(),
-            };
-            let details: Vec<String> = note.into_iter().map(String::from).chain([v4]).collect();
-            let details: Vec<String> = details.iter().map(|s| p.dim(s)).collect();
-            lines.extend(row(p, "IPv6", &value, &details, width));
+        if let Some(router) = &self.router {
+            lines.extend(router_row(p, router, width));
         }
-
-        if let Some(r) = &self.router {
-            let mut details = Vec::new();
-            if let Some(ms) = r.loaded_ms {
-                let added = fmt_ms((ms - r.idle_ms).max(0.0));
-                details.push(p.dim(&format!("+{added} under load")));
-            }
-            details.extend(r.lag_source().map(|source| match source {
-                LagSource::Home => p.warn("most lag is here"),
-                LagSource::Both => p.dim("some lag is here"),
-                LagSource::Beyond => p.dim("lag is past it"),
-                LagSource::Unclear => p.dim("too busy to judge"),
-            }));
-            lines.extend(row(
-                p,
-                "Router",
-                &p.bold(&fmt_ms(r.idle_ms)),
-                &details,
-                width,
-            ));
-        }
-
         lines.extend(match &self.dns {
+            Some(dns) => dns_row(p, dns, width),
             None => pending("DNS"),
-            Some(dns) => {
-                let value = match dns.system_ms {
-                    Some(ms) if dns.issue().is_some() => p.warn(&fmt_ms(ms)),
-                    Some(ms) => p.bold(&fmt_ms(ms)),
-                    None => p.bad("failed"),
-                };
-                let others: Vec<String> = dns
-                    .public
-                    .iter()
-                    .filter_map(|r| Some(p.dim(&format!("{} {}", r.name, fmt_ms(r.ms?)))))
-                    .collect();
-                row(p, "DNS", &value, &others, width)
-            }
         });
-
         match &self.bufferbloat {
-            Some(bb) => {
-                let mut details = vec![p.dim(&format!("+{} vs idle", fmt_ms(bb.delta_ms)))];
-                // Per-direction p90 under load, like Ookla's per-stage loaded latency.
-                for (arrow, ms) in [("↓", bb.download_loaded_ms), ("↑", bb.upload_loaded_ms)] {
-                    if let Some(ms) = ms {
-                        details.push(p.dim(&format!("{arrow} {}", fmt_ms(ms))));
-                    }
-                }
-                details.push(p.dim(&format!("jitter {}", fmt_ms(bb.loaded_jitter_ms))));
-                if bb.stalled_pct > 0.0 {
-                    details.push(p.warn(&format!("{}% stalled", bb.stalled_pct)));
-                }
-                let value = p.bold(&fmt_ms(bb.loaded_ms));
-                lines.extend(row(p, "Under load", &value, &details, width));
-
-                let (grade, meaning) = grade_text(p, bb);
-                lines.extend(row(p, "Bufferbloat", &grade, &[p.dim(&meaning)], width));
-            }
+            Some(bb) => lines.extend(loaded_rows(p, bb, width)),
             // Finished without samples: nothing to show, so no empty rows.
             None if done => {}
             None => {
                 lines.extend(pending("Under load"));
                 // Its details take two lines.
-                lines.push(String::new());
+                lines.push(String::default());
                 lines.extend(pending("Bufferbloat"));
             }
         }
         lines
     }
+}
+
+fn ping_row(p: Paint, ping: &Ping, verbose: bool, width: usize) -> Vec<String> {
+    // None when every ping failed: "failed", not a misleading 0 ms.
+    let value = match ping.avg_ms {
+        Some(ms) if ms > 80.0 => p.warn(&fmt_ms(ms)),
+        Some(ms) => p.bold(&fmt_ms(ms)),
+        None => p.bad("failed"),
+    };
+    let mut details = Vec::new();
+    if let Some(ms) = ping.jitter_ms {
+        let text = format!("jitter {}", fmt_ms(ms));
+        details.push(if ms > 20.0 {
+            p.warn(&text)
+        } else {
+            p.dim(&text)
+        });
+    }
+    let text = format!("{}% loss", ping.loss_pct);
+    details.push(if ping.loss_pct > 0.0 {
+        p.bad(&text)
+    } else {
+        p.dim(&text)
+    });
+    if let (true, Some(lo), Some(hi)) = (verbose, ping.low_ms, ping.high_ms) {
+        details.push(p.dim(&format!("low {lo:.1}, high {}", fmt_ms(hi))));
+    }
+    row(p, "Ping", &value, &details, width)
+}
+
+fn ipv6_row(p: Paint, f: &Families, width: usize) -> Vec<String> {
+    let (value, note) = match f.ipv6 {
+        Reach::Ok { ms } if f.ipv6_is_slow() => (p.warn(&fmt_ms(ms)), None),
+        Reach::Ok { ms } => (p.bold(&fmt_ms(ms)), None),
+        Reach::Broken => (p.bad("broken"), None),
+        Reach::Unavailable => (p.dim("none"), Some("not offered by this network")),
+    };
+    let v4 = match f.ipv4 {
+        Reach::Ok { ms } => format!("IPv4 {}", fmt_ms(ms)),
+        Reach::Broken => "IPv4 broken".to_string(),
+        Reach::Unavailable => "no IPv4".to_string(),
+    };
+    let details: Vec<String> = note.into_iter().map(String::from).chain([v4]).collect();
+    let details: Vec<String> = details.iter().map(|s| p.dim(s)).collect();
+    row(p, "IPv6", &value, &details, width)
+}
+
+fn router_row(p: Paint, r: &RouterResult, width: usize) -> Vec<String> {
+    let mut details = Vec::new();
+    if let Some(ms) = r.loaded_ms {
+        let added = fmt_ms((ms - r.idle_ms).max(0.0));
+        details.push(p.dim(&format!("+{added} under load")));
+    }
+    details.extend(r.lag_source().map(|source| match source {
+        LagSource::Home => p.warn("most lag is here"),
+        LagSource::Both => p.dim("some lag is here"),
+        LagSource::Beyond => p.dim("lag is past it"),
+        LagSource::Unclear => p.dim("too busy to judge"),
+    }));
+    row(p, "Router", &p.bold(&fmt_ms(r.idle_ms)), &details, width)
+}
+
+fn dns_row(p: Paint, dns: &DnsResult, width: usize) -> Vec<String> {
+    let value = match dns.system_ms {
+        Some(ms) if dns.issue().is_some() => p.warn(&fmt_ms(ms)),
+        Some(ms) => p.bold(&fmt_ms(ms)),
+        None => p.bad("failed"),
+    };
+    let others: Vec<String> = dns
+        .public
+        .iter()
+        .filter_map(|r| Some(p.dim(&format!("{} {}", r.name, fmt_ms(r.ms?)))))
+        .collect();
+    row(p, "DNS", &value, &others, width)
+}
+
+/// Latency under load, and the grade it earns.
+fn loaded_rows(p: Paint, bb: &BufferbloatResult, width: usize) -> Vec<String> {
+    let mut details = vec![p.dim(&format!("+{} vs idle", fmt_ms(bb.delta_ms)))];
+    // Per-direction p90 under load, like Ookla's per-stage loaded latency.
+    for (arrow, ms) in [("↓", bb.download_loaded_ms), ("↑", bb.upload_loaded_ms)] {
+        if let Some(ms) = ms {
+            details.push(p.dim(&format!("{arrow} {}", fmt_ms(ms))));
+        }
+    }
+    details.push(p.dim(&format!("jitter {}", fmt_ms(bb.loaded_jitter_ms))));
+    if bb.stalled_pct > 0.0 {
+        details.push(p.warn(&format!("{}% stalled", bb.stalled_pct)));
+    }
+    let value = p.bold(&fmt_ms(bb.loaded_ms));
+    let mut lines = row(p, "Under load", &value, &details, width);
+
+    let (grade, meaning) = grade_text(p, bb);
+    lines.extend(row(p, "Bufferbloat", &grade, &[p.dim(&meaning)], width));
+    lines
 }
 
 /// One line of activities, each marked and, if held back, with the reason.
@@ -584,7 +587,7 @@ fn rating_lines(p: Paint, ratings: &[Rating], width: usize) -> Vec<String> {
             };
             let reason = match r.limited_by {
                 Some(reason) => p.dim(&format!(" ({reason})")),
-                None => String::new(),
+                None => String::default(),
             };
             format!("{mark} {}{reason}", r.activity)
         })
@@ -690,10 +693,10 @@ pub fn history_lines(
     term_width: usize,
 ) -> Vec<String> {
     let p = Paint { color };
-    let mut out = vec![String::new()];
+    let mut out = vec![String::default()];
     if runs.is_empty() {
         out.push(format!("{MARGIN}No saved runs yet. Each test adds one."));
-        out.push(String::new());
+        out.push(String::default());
         return out;
     }
 
@@ -735,7 +738,7 @@ pub fn history_lines(
         p.bold("History"),
         p.dim(&format!("last {} of {total}", runs.len()))
     ));
-    out.push(String::new());
+    out.push(String::default());
     for (i, row) in rows.iter().enumerate() {
         let mut line = MARGIN.to_string();
         for (c, cell) in row.iter().take(shown).enumerate() {
@@ -756,13 +759,13 @@ pub fn history_lines(
         }
         out.push(line);
     }
-    out.push(String::new());
+    out.push(String::default());
     if let Some(trend) = trend {
         out.extend(trend_lines(p, trend, room.min(MAX_WIDTH)));
-        out.push(String::new());
+        out.push(String::default());
     }
     out.push(format!("{MARGIN}{}", p.dim(path)));
-    out.push(String::new());
+    out.push(String::default());
     out
 }
 
@@ -960,7 +963,7 @@ mod tests {
                     .map(|i| RegionResult {
                         code: "ZA".into(),
                         city: "Johannesburg (Africa)".into(),
-                        host: String::new(),
+                        host: String::default(),
                         ms: (i > 0).then_some(i as f64 * 20.0),
                     })
                     .collect(),
@@ -1109,7 +1112,10 @@ mod tests {
         let (top, bottom) = graph(&[0.0, 50.0, 100.0], 3);
         assert_eq!(top, "  █");
         assert_eq!(bottom, "▁██");
-        assert_eq!(graph(&[0.0, 0.0], 2), (String::new(), String::new()));
+        assert_eq!(
+            graph(&[0.0, 0.0], 2),
+            (String::default(), String::default())
+        );
     }
 
     #[test]
@@ -1117,7 +1123,7 @@ mod tests {
         let run = Run {
             at: "2026-12-23T12:00:00+05:30".into(),
             mode: "quick".into(),
-            server: String::new(),
+            server: String::default(),
             ip_family: None,
             max_data_mb: None,
             asn: None,
@@ -1155,7 +1161,7 @@ mod tests {
         let region = |ms| RegionResult {
             code: "ZA".into(),
             city: "Johannesburg (Africa)".into(),
-            host: String::new(),
+            host: String::default(),
             ms: Some(ms),
         };
         let lines = region_lines(Paint { color: false }, &[region(200.0), region(2303.0)], 40);
