@@ -170,7 +170,7 @@ pub fn analyze(
 
     // An ungraded result ("?": too few samples) must not drive the verdict.
     let delta = bufferbloat
-        .filter(|bb| bb.grade != "?")
+        .filter(|bb| bb.is_graded())
         .map_or(0.0, |bb| bb.delta_ms);
     let bb_grade = bufferbloat.map_or("?", |bb| bb.grade.as_str());
 
@@ -227,6 +227,7 @@ mod tests {
             download_loaded_ms: None,
             upload_loaded_ms: None,
             samples: 50,
+            loaded_jitter_ms: 0.0,
             stalled_pct: 0.0,
             server_stalled_pct: 0.0,
         }

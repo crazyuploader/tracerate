@@ -1,4 +1,4 @@
-use crate::tester::{split_stalls, Loaded};
+use crate::tester::{jitter, split_stalls, Loaded};
 use crate::util;
 
 #[derive(Clone, serde::Serialize)]
@@ -12,6 +12,8 @@ pub struct BufferbloatResult {
     pub download_loaded_ms: Option<f64>,
     /// p90 latency while uploading; `None` when upload was skipped or no sample was taken.
     pub upload_loaded_ms: Option<f64>,
+    /// Jitter under load in the direction where it is worse.
+    pub loaded_jitter_ms: f64,
     /// Share of connects under load whose first packet was dropped, in the
     /// worse direction, 0.0-100.0. Not part of the latencies above.
     pub stalled_pct: f64,
@@ -19,6 +21,22 @@ pub struct BufferbloatResult {
     pub server_stalled_pct: f64,
     /// Loaded-latency samples behind the grade; below `MIN_GRADED_SAMPLES` the grade is "?".
     pub samples: usize,
+}
+
+impl BufferbloatResult {
+    pub fn is_graded(&self) -> bool {
+        self.grade != "?"
+    }
+
+    /// Grade C or worse.
+    pub fn is_noticeable(&self) -> bool {
+        matches!(self.grade.as_str(), "C" | "D" | "F")
+    }
+
+    /// True when the upload set the grade.
+    pub fn upload_is_worse(&self) -> bool {
+        self.upload_loaded_ms == Some(self.loaded_ms)
+    }
 }
 
 /// Fewest samples in one direction that get a grade (about 2 s of testing at one ping per 100 ms).
@@ -30,6 +48,7 @@ pub const SEVERE_DELTA_MS: f64 = 200.0;
 /// Latency under load in one direction.
 struct Direction {
     p90_ms: f64,
+    jitter_ms: f64,
     samples: usize,
     stalled_pct: f64,
     server_stalled_pct: f64,
@@ -52,6 +71,7 @@ impl Direction {
             .then(|| share(stalled, loaded.control.len()));
         Some(Self {
             p90_ms: util::percentile(&queued, 90.0),
+            jitter_ms: jitter(&queued),
             samples: queued.len(),
             stalled_pct: control.map_or(server_stalled_pct, |c| c.min(server_stalled_pct)),
             server_stalled_pct,
@@ -111,6 +131,7 @@ pub fn from_samples(
         delta_ms: util::round2(delta),
         grade: grade.to_string(),
         samples: worse.samples,
+        loaded_jitter_ms: util::round2(worst(|d| d.jitter_ms)),
         stalled_pct: util::round1(worst(|d| d.stalled_pct)),
         server_stalled_pct: util::round1(worst(|d| d.server_stalled_pct)),
         download_loaded_ms: down.as_ref().map(|d| util::round2(d.p90_ms)),
