@@ -44,18 +44,20 @@ The report updates in place while the tests run, then stays in your scrollback. 
 | Command                        | Description                                                                                                  |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------ |
 | `tracerate`                    | Full test (download, upload, latency under load, regional latency)                                           |
-| `tracerate --quick`            | Fast test (10s download only, skips upload and regional latency)                                             |
+| `tracerate --quick`            | Fast test (10s download at most, skips upload and regional latency)                                          |
 | `tracerate --combined`         | Run download and upload simultaneously instead of one after the other                                        |
-| `tracerate --duration 30`      | Max download/upload duration in seconds, 1-300; stops early once speed is stable (default: 30)               |
+| `tracerate --duration 30`      | Max download/upload duration in seconds, 1-300 (default: 15, or 10 with `--quick` or `--combined`)           |
 | `tracerate --streams 8`        | Parallel streams for download/upload, 1-32 (default: 16)                                                     |
 | `tracerate --output json`      | Machine-readable JSON output                                                                                 |
 | `tracerate --verbose`          | Also show the test server, streams and ping range                                                            |
-| `tracerate --fixed-duration`   | Always run the full --duration (no early stop once speed is stable)                                          |
+| `tracerate --fixed-duration`   | Always run the full --duration; never stop early                                                             |
 | `tracerate --max-data 50`      | Stop speed tests after about 50 MB, for metered connections (uses at most 4 streams)                         |
 | `tracerate -4` / `-6`          | Use IPv4 only / IPv6 only                                                                                    |
 | `tracerate --download-url URL` | Custom download URL (must contain `{bytes}`); also sets the ping, DNS and latency-under-load host            |
 | `tracerate --upload-url URL`   | Custom upload (POST) URL                                                                                     |
 | `tracerate --no-color`         | Disable colored output (`NO_COLOR` is also respected)                                                        |
+
+Each speed test stops early, after 5 seconds or more, once the speed is stable or 200 MB have moved. On a fast link a full test still uses several hundred MB; use `--max-data` or `--quick` to use less.
 
 Exit codes: `0` on success, `1` if the download measured nothing, `2` on invalid arguments, `3` if the test finished but found a problem (packet loss, severe bufferbloat, high latency or jitter; weaker issues still exit `0`), `130` on Ctrl-C.
 
