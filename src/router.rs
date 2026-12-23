@@ -84,9 +84,13 @@ impl RouterResult {
 }
 
 /// The router's address with a port that answers, and its idle latency.
-/// `None` without a private default gateway (servers, some VPNs) or when it
-/// answers on no port.
+/// `None` with `-6`, without a private default gateway (servers, some VPNs), or
+/// when it answers on no port.
 pub async fn find() -> Option<(SocketAddr, RouterResult)> {
+    // Only IPv4 gateways can be found, and -6 must not touch IPv4.
+    if tester::IP_FAMILY.get().is_some_and(IpAddr::is_ipv6) {
+        return None;
+    }
     let ip = IpAddr::V4(gateway().await?);
     let tries = PORTS.map(|port| async move {
         let addr = SocketAddr::new(ip, port);

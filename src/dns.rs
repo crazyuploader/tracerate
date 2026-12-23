@@ -79,7 +79,8 @@ pub async fn measure() -> DnsResult {
 }
 
 /// The configured resolver, or the system's own lookup where there is no
-/// resolv.conf (Windows) or its servers do not answer (some VPNs).
+/// resolv.conf (Windows), its servers do not answer (some VPNs), or they are not
+/// in the address family that `-4` or `-6` asks for.
 async fn time_system() -> Option<f64> {
     let config = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     for server in nameservers(&config) {
@@ -89,7 +90,8 @@ async fn time_system() -> Option<f64> {
             .await
             .ok()
             .and_then(|mut a| a.next());
-        if let Some(addr) = addr {
+        // -4 and -6 hold for DNS too.
+        if let Some(addr) = addr.filter(tester::family_ok) {
             if let Some(ms) = time_resolver(addr).await {
                 return Some(ms);
             }

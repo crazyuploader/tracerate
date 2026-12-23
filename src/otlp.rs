@@ -68,7 +68,10 @@ impl Exporter {
     }
 
     async fn post(&self, payload: &Value) -> Result<(), String> {
-        let failed = |why: String| format!("cannot send metrics to {}: {why}", self.url);
+        let failed = |why: String| {
+            let why = self.without_secrets(why);
+            format!("cannot send metrics to {}: {why}", public_url(&self.url))
+        };
         // Not the client of the speed tests: that one is bound to the address
         // family under test. Redirects could carry the keys to another host.
         let client = reqwest::Client::builder()
@@ -88,8 +91,13 @@ impl Exporter {
         if !status.is_success() {
             return Err(failed(format!("the server answered {status}")));
         }
-        // Accepted, but perhaps not all of it.
-        let body: Value = response.json().await.unwrap_or_default();
+        // Accepted, but perhaps not all of it. An empty or non-JSON answer, which
+        // some collectors give, reports no rejection.
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| failed(root_cause(&e.without_url())))?;
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
         let partial = &body["partialSuccess"];
         let rejected = match &partial["rejectedDataPoints"] {
             Value::String(n) => n.parse().unwrap_or(0),
@@ -102,6 +110,14 @@ impl Exporter {
             return Err(failed(format!("{rejected} values rejected: {why}")));
         }
         Ok(())
+    }
+
+    /// Hides header values that a server repeats in its error message.
+    fn without_secrets(&self, text: String) -> String {
+        self.headers
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .fold(text, |text, (_, value)| text.replace(value, "***"))
     }
 
     fn payload(&self, opts: &Options, outcome: &Outcome) -> Value {
@@ -131,6 +147,8 @@ impl Exporter {
         let number = |key: &str| outcome.result[key].as_f64();
         // 0 Mbps means the test failed, which tracerate.up reports.
         let speed = |key: &str| number(key).filter(|mbps| *mbps > 0.0).map(|m| m * 1e6);
+        // Here 0 is a finding: the transfer kept stopping.
+        let floor = |key: &str| number(key).map(|m| m * 1e6);
         let bloat = outcome.bufferbloat.as_ref();
         let router = outcome.router.as_ref();
         let up = if speed("download_mbps").is_some() {
@@ -144,13 +162,13 @@ impl Exporter {
             (
                 "tracerate.download.floor",
                 "bit/s",
-                speed("download_floor_mbps"),
+                floor("download_floor_mbps"),
             ),
             ("tracerate.upload.speed", "bit/s", speed("upload_mbps")),
             (
                 "tracerate.upload.floor",
                 "bit/s",
-                speed("upload_floor_mbps"),
+                floor("upload_floor_mbps"),
             ),
             ("tracerate.ping.latency", "ms", number("ping_ms")),
             ("tracerate.ping.jitter", "ms", number("jitter_ms")),
@@ -220,12 +238,29 @@ fn attributes<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<Value>
 
 /// Appends the metrics path to a base URL, unless it is already there.
 fn metrics_url(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.ends_with(METRICS_PATH) {
-        base.to_string()
-    } else {
-        format!("{base}/{METRICS_PATH}")
+    let Ok(mut url) = reqwest::Url::parse(base) else {
+        // Sending will fail and say why.
+        return base.to_string();
+    };
+    let path = url.path().trim_end_matches('/');
+    if !path.ends_with(METRICS_PATH) {
+        let path = format!("{path}/{METRICS_PATH}");
+        url.set_path(&path);
     }
+    url.to_string()
+}
+
+/// The URL for messages, without a login or a query that may hold a key.
+fn public_url(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        return "an invalid URL".to_string();
+    };
+    // These fail only for URLs that cannot have a login.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 /// Parses `key1=value1,key2=value2`, with percent-encoded values.
@@ -274,6 +309,10 @@ mod tests {
             "http://c:4318/v1/metrics"
         );
         assert_eq!(url("http://c/v1/metrics", &[]), "http://c/v1/metrics");
+        assert_eq!(
+            url("http://c/in?t=home", &[]),
+            "http://c/in/v1/metrics?t=home"
+        );
     }
 
     #[test]
@@ -340,17 +379,22 @@ mod tests {
     async fn failures_are_explained_without_the_key() {
         let key = [("OTEL_EXPORTER_OTLP_HEADERS", "x-key=secret")];
         let (url, _served) = serve("401 Unauthorized", "").await;
+        let url = url.replace("http://", "http://me:hunter2@") + "/?token=t0ken";
         let error = exporter(&url, &key).post(&json!({ "probe": 1 })).await;
         let error = error.unwrap_err();
         assert!(error.contains("401"), "{error}");
-        assert!(!error.contains("secret"), "{error}");
+        for private in ["secret", "hunter2", "me", "t0ken"] {
+            assert!(!error.replace("metrics", "").contains(private), "{error}");
+        }
 
         let (url, _served) = serve(
             "200 OK",
-            r#"{"partialSuccess":{"rejectedDataPoints":"3","errorMessage":"too old"}}"#,
+            r#"{"partialSuccess":{"rejectedDataPoints":"3","errorMessage":"too old for secret"}}"#,
         )
         .await;
         let error = exporter(&url, &key).post(&json!({ "probe": 1 })).await;
-        assert!(error.unwrap_err().contains("3 values rejected: too old"));
+        assert!(error
+            .unwrap_err()
+            .contains("3 values rejected: too old for ***"));
     }
 }

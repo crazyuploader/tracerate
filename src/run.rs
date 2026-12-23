@@ -140,13 +140,13 @@ impl Outcome {
     }
 
     /// Completes the report the live view was drawing.
-    pub fn finish_view(self, view: &mut View) {
+    pub fn finish_view(&self, view: &mut View) {
         view.started_at = self.started_at();
         view.duration_s = self.duration_s;
         view.total_bytes = self.total_bytes;
-        view.ratings = self.ratings;
-        view.regions = self.regions;
-        view.summary = Some(self.summary);
+        view.ratings.clone_from(&self.ratings);
+        view.regions.clone_from(&self.regions);
+        view.summary = Some(self.summary.clone());
     }
 }
 

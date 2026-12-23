@@ -143,28 +143,27 @@ async fn test_once(cli: &Cli) -> i32 {
         view.changes = save_run(&outcome.to_history(&opts));
     }
 
+    if json {
+        match serde_json::to_string_pretty(&outcome.to_json()) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("error: failed to serialize output: {e}");
+                return 1;
+            }
+        }
+    } else {
+        outcome.finish_view(&mut view);
+        let width = console::Term::stdout().size().1 as usize;
+        for line in view.frame(console::colors_enabled(), width, None) {
+            println!("{line}");
+        }
+    }
+
+    // After the report: a slow collector must not hold it back.
     if let Some(endpoint) = &cli.otlp {
         if let Err(e) = otlp::Exporter::new(endpoint).send(&opts, &outcome).await {
             eprintln!("warning: {e}");
         }
-    }
-
-    if json {
-        return match serde_json::to_string_pretty(&outcome.to_json()) {
-            Ok(s) => {
-                println!("{s}");
-                exit_code
-            }
-            Err(e) => {
-                eprintln!("error: failed to serialize output: {e}");
-                1
-            }
-        };
-    }
-    outcome.finish_view(&mut view);
-    let width = console::Term::stdout().size().1 as usize;
-    for line in view.frame(console::colors_enabled(), width, None) {
-        println!("{line}");
     }
     exit_code
 }

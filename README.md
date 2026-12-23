@@ -63,7 +63,7 @@ The report updates in place while the tests run, then stays in your scrollback. 
 | `tracerate --fixed-duration`   | Always run the full --duration; never stop early                                                             |
 | `tracerate --max-data 50`      | Stop speed tests after about 50 MB, for metered connections (uses at most 4 streams)                         |
 | `tracerate -4` / `-6`          | Use IPv4 only / IPv6 only                                                                                    |
-| `tracerate --download-url URL` | Custom download URL (must contain `{bytes}`); also sets the ping, DNS and latency-under-load host            |
+| `tracerate --download-url URL` | Custom download URL (must contain `{bytes}`); its host is also pinged, idle and under load                   |
 | `tracerate --upload-url URL`   | Custom upload (POST) URL                                                                                     |
 | `tracerate --no-color`         | Disable colored output (`NO_COLOR` is also respected)                                                        |
 | `tracerate --no-save`          | Leave this run out of the history                                                                            |
@@ -78,7 +78,7 @@ Exit codes: `0` on success, `1` if the download measured nothing, `2` on invalid
 
 ### History
 
-Each run is added to `~/.local/state/tracerate/history.jsonl` (`$XDG_STATE_HOME` is respected; `%LOCALAPPDATA%` on Windows), and the report shows the change since the last run of the same kind on the same network. Your public IP address is not saved. Use `--no-save` to skip a run, or delete the file to clear the history.
+Each run is added to `~/.local/state/tracerate/history.jsonl` (`$XDG_STATE_HOME` is respected; `%LOCALAPPDATA%` on Windows), and the report shows the change since the last run of the same kind through the same provider. Your public IP address is not saved. Use `--no-save` to skip a run, or delete the file to clear the history.
 
 `tracerate history` lists past runs with a speed graph and medians. With enough runs across the day, it also names your slowest hours.
 
@@ -123,6 +123,7 @@ Download archives for Linux (AMD64/ARM64), macOS (Intel/ARM64), and Windows (AMD
 
 ```sh
 tracerate completions zsh > "${fpath[1]}/_tracerate"                                # zsh
+mkdir -p ~/.local/share/bash-completion/completions ~/.config/fish/completions
 tracerate completions bash > ~/.local/share/bash-completion/completions/tracerate   # bash
 tracerate completions fish > ~/.config/fish/completions/tracerate.fish              # fish
 ```

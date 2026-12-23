@@ -78,7 +78,7 @@ impl Live {
             painter.tick += 1;
             let tick = painter.tick;
             // Nothing useful to do if stderr is gone.
-            let _ = painter.paint(&lock(&self.view), Some(tick));
+            let _ = painter.paint(&lock(&self.view), Some(tick), true);
         }
         painter.active
     }
@@ -103,7 +103,7 @@ impl Live {
             painter.active = false;
             let mut view = lock(&self.view);
             view.status = "Cancelled";
-            let _ = painter.paint(&view, None);
+            let _ = painter.paint(&view, None, false);
             let _ = painter.term.show_cursor();
             let _ = painter.term.flush();
         }
@@ -111,38 +111,57 @@ impl Live {
 }
 
 impl Painter {
-    fn paint(&mut self, view: &View, tick: Option<usize>) -> std::io::Result<()> {
+    /// With `fit`, cuts the frame to the screen. A taller one scrolls and could
+    /// not be erased, which only matters if another frame follows.
+    fn paint(&mut self, view: &View, tick: Option<usize>, fit: bool) -> std::io::Result<()> {
         let (rows, cols) = self.term.size();
         let color = console::colors_enabled_stderr();
         let mut lines = view.frame(color, cols as usize, tick);
-        // A frame taller than the screen scrolls, and could not be erased.
-        lines.truncate((rows as usize).saturating_sub(1));
+        if fit {
+            lines.truncate((rows as usize).saturating_sub(1));
+        }
 
         if color {
             self.term.write_str(SYNC_START)?;
         }
-        self.erase()?;
+        // Line by line: clearing from the top row down makes tmux save the
+        // screen to its scrollback, once for every frame.
+        self.move_to_top()?;
         for line in &lines {
             // One column short: some terminals wrap on the last one.
             let line = console::truncate_str(line, (cols as usize).saturating_sub(1), "…");
             self.drawn.push(console::measure_text_width(&line));
+            self.term.clear_line()?;
             self.term.write_line(&line)?;
         }
+        // Whatever a taller frame before this one left behind.
+        self.term.clear_to_end_of_screen()?;
         if color {
             self.term.write_str(SYNC_END)?;
         }
         self.term.flush()
     }
 
-    fn erase(&mut self) -> std::io::Result<()> {
-        if self.drawn.is_empty() {
-            return Ok(());
-        }
-        let cols = self.term.size().1 as usize;
-        self.term
-            .move_cursor_up(rows_on_screen(&self.drawn, cols))?;
+    /// Moves to the first row of the last frame, and returns the rows it took.
+    fn move_to_top(&mut self) -> std::io::Result<usize> {
+        let rows = rows_on_screen(&self.drawn, self.term.size().1 as usize);
         self.drawn.clear();
-        self.term.clear_to_end_of_screen()
+        if rows > 0 {
+            self.term.move_cursor_up(rows)?;
+        }
+        Ok(rows)
+    }
+
+    fn erase(&mut self) -> std::io::Result<()> {
+        let rows = self.move_to_top()?;
+        for _ in 0..rows {
+            self.term.clear_line()?;
+            self.term.move_cursor_down(1)?;
+        }
+        if rows > 0 {
+            self.term.move_cursor_up(rows)?;
+        }
+        Ok(())
     }
 }
 

@@ -19,6 +19,9 @@ pub struct BufferbloatResult {
     pub stalled_pct: f64,
     /// The same towards the test server alone, which may also drop packets itself.
     pub server_stalled_pct: f64,
+    /// Which direction the grade and `loaded_ms` come from.
+    #[serde(skip)]
+    pub upload_is_worse: bool,
     /// Loaded-latency samples behind the grade; below `MIN_GRADED_SAMPLES` the grade is "?".
     pub samples: usize,
 }
@@ -35,7 +38,7 @@ impl BufferbloatResult {
 
     /// True when the upload set the grade.
     pub fn upload_is_worse(&self) -> bool {
-        self.upload_loaded_ms == Some(self.loaded_ms)
+        self.upload_is_worse
     }
 }
 
@@ -63,8 +66,8 @@ impl Direction {
         let (queued, stalled) = split_stalls(&loaded.server);
         let server_stalled_pct = share(stalled, loaded.server.len());
         // The link drops packets to everyone. What only the server shows is its
-        // own rate limiting, so the smaller share is the link's. A control host
-        // that hardly ever answers in time proves nothing.
+        // own rate limiting, so the smaller share is the link's. Without a control
+        // host that answers in time, nothing is held against the link.
         let (_, stalled) = split_stalls(&loaded.control);
         let control = (!loaded.control.is_empty()
             && util::percentile(&loaded.control, 50.0) < 1000.0)
@@ -73,7 +76,7 @@ impl Direction {
             p90_ms: util::percentile(&queued, 90.0),
             jitter_ms: jitter(&queued),
             samples: queued.len(),
-            stalled_pct: control.map_or(server_stalled_pct, |c| c.min(server_stalled_pct)),
+            stalled_pct: control.map_or(0.0, |c| c.min(server_stalled_pct)),
             server_stalled_pct,
         })
     }
@@ -118,6 +121,7 @@ pub fn from_samples(
         let graded = |d: &Direction| d.samples >= MIN_GRADED_SAMPLES;
         (graded(a).cmp(&graded(b))).then(a.p90_ms.total_cmp(&b.p90_ms))
     })?;
+    let upload_is_worse = up.as_ref().is_some_and(|up| std::ptr::eq(up, worse));
     let delta = (worse.p90_ms - idle).max(0.0);
     let grade = if worse.samples < MIN_GRADED_SAMPLES {
         "?"
@@ -130,6 +134,7 @@ pub fn from_samples(
         loaded_ms: util::round2(worse.p90_ms),
         delta_ms: util::round2(delta),
         grade: grade.to_string(),
+        upload_is_worse,
         samples: worse.samples,
         loaded_jitter_ms: util::round2(worst(|d| d.jitter_ms)),
         stalled_pct: util::round1(worst(|d| d.stalled_pct)),
@@ -199,7 +204,7 @@ mod tests {
         let r = from_samples(Some(10.0), &on(&[80.0; 118]), Some(&on(&up))).unwrap();
         assert_eq!(r.upload_loaded_ms, Some(85.0));
         assert_eq!(r.grade, "C");
-        assert_eq!(r.stalled_pct, 13.6);
+        assert_eq!(r.server_stalled_pct, 13.6);
     }
 
     #[test]
@@ -210,10 +215,28 @@ mod tests {
         let r = from_samples(Some(10.0), &load, None).unwrap();
         assert_eq!((r.stalled_pct, r.server_stalled_pct), (0.0, 3.0));
 
-        // A blocked control host cannot vouch for the link.
+        // A blocked control host confirms nothing.
         load.control = vec![3000.0; 100];
         let r = from_samples(Some(10.0), &load, None).unwrap();
-        assert_eq!(r.stalled_pct, 3.0);
+        assert_eq!((r.stalled_pct, r.server_stalled_pct), (0.0, 3.0));
+    }
+
+    #[test]
+    fn stalls_both_hosts_show_are_the_links() {
+        let mut load = on(&[80.0; 90]);
+        load.server.extend([1080.0; 10]);
+        load.control = [vec![90.0; 95], vec![1090.0; 5]].concat();
+        let r = from_samples(Some(10.0), &load, None).unwrap();
+        assert_eq!((r.stalled_pct, r.server_stalled_pct), (5.0, 10.0));
+    }
+
+    #[test]
+    fn the_graded_direction_survives_rounding() {
+        // Both show as 100.00 ms, but the download is the worse one.
+        let r = from_samples(Some(10.0), &on(&[100.004; 30]), Some(&on(&[100.001; 30])));
+        assert!(!r.unwrap().upload_is_worse());
+        let r = from_samples(Some(10.0), &on(&[100.001; 30]), Some(&on(&[100.004; 30])));
+        assert!(r.unwrap().upload_is_worse());
     }
 
     #[test]
