@@ -113,6 +113,10 @@ struct Cli {
     )]
     output: String,
 
+    /// Same as --output json
+    #[arg(long, conflicts_with = "output", help_heading = "Output")]
+    json: bool,
+
     /// Also show the test server, streams and ping range
     #[arg(short, long, help_heading = "Output")]
     verbose: bool,
@@ -131,13 +135,16 @@ enum Command {
     /// List past runs
     History {
         /// How many runs to list
-        #[arg(short = 'n', long, value_name = "N", default_value_t = 20)]
-        limit: usize,
+        #[arg(short = 'n', long, value_name = "N", default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
 
         /// Print the runs as JSON
         #[arg(long)]
         json: bool,
     },
+
+    /// Print a shell completion script
+    Completions { shell: clap_complete::Shell },
 }
 
 /// Runs `tracerate history` and returns the exit code.
@@ -275,7 +282,12 @@ async fn main() {
 
     if let Some(command) = cli.command {
         std::process::exit(match command {
-            Command::History { limit, json } => show_history(limit, json),
+            Command::History { limit, json } => show_history(limit as usize, json),
+            Command::Completions { shell } => {
+                let mut cmd = <Cli as clap::CommandFactory>::command();
+                clap_complete::generate(shell, &mut cmd, "tracerate", &mut std::io::stdout());
+                0
+            }
         });
     }
 
@@ -306,7 +318,7 @@ async fn main() {
     let test_upload = !cli.quick;
     let test_regions = !cli.quick;
     let test_combined = cli.combined;
-    let json = cli.output == "json";
+    let json = cli.json || cli.output == "json";
 
     // Under a cap, fewer streams: each stream's buffers and in-flight data
     // add to the overshoot past the cap.
@@ -511,7 +523,6 @@ async fn main() {
         0
     };
 
-    // Before the final report, so a warning is not drawn over by it.
     let past_run = history::Run {
         at: test_start.to_rfc3339(),
         mode: match (cli.quick, cli.combined) {
@@ -531,6 +542,7 @@ async fn main() {
         loaded_ms: bufferbloat.as_ref().map(|bb| bb.loaded_ms),
         grade: bufferbloat.as_ref().map(|bb| bb.grade.clone()),
     };
+    // The live frame must be gone before save_run can print a warning.
     let mut view = live.finish();
     // A run that measured nothing would only spoil later comparisons.
     if !cli.no_save && download_mbps > 0.0 {
@@ -607,6 +619,19 @@ mod tests {
     fn cli_definition_is_valid() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn json_shorthand_and_subcommands_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["tracerate"], args].concat());
+        assert!(parse(&["--json"]).unwrap().json);
+        assert!(parse(&["--json", "--output", "pretty"]).is_err());
+        assert!(parse(&["history", "-n", "5", "--json"]).is_ok());
+        assert!(parse(&["history", "-n", "0"]).is_err());
+        assert!(parse(&["completions", "zsh"]).is_ok());
+        assert!(parse(&["completions", "nope"]).is_err());
+        // A test flag before a subcommand would be silently ignored.
+        assert!(parse(&["--quick", "history"]).is_err());
     }
 
     #[test]
