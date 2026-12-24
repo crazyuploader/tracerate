@@ -31,12 +31,14 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             archive: tracerate_Linux_arm64.tar.gz
+          # GitHub is short of ARM64 Macs and cancels jobs that wait too long, so
+          # both macOS binaries are built on an Intel Mac.
           - name: macOS ARM64
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
             archive: tracerate_Darwin_arm64.tar.gz
           - name: macOS Intel
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tracerate_Darwin_x86_64.tar.gz
           - name: Windows AMD64
@@ -60,6 +62,14 @@ jobs:
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # An Intel Mac cannot run this binary, and macOS refuses to start ARM64
+      # programs without a valid signature.
+      - name: Check binary (macOS ARM64)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          test "$(lipo -archs target/${{ matrix.target }}/release/tracerate)" = arm64
+          codesign --verify --verbose target/${{ matrix.target }}/release/tracerate
 
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
