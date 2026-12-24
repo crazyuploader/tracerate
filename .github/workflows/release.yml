@@ -124,9 +124,12 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        # Cloudflare caches .exe files for hours. no-cache makes it check for a
+        # newer file each time, so the binary always matches its checksum.
         run: |
           aws s3 cp artifacts/ s3://${{ secrets.R2_BUCKET_NAME }}/tracerate/latest/ \
             --recursive \
+            --cache-control "no-cache" \
             --endpoint-url https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com \
             --region auto
 
