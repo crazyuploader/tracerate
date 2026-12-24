@@ -84,7 +84,8 @@ jobs:
         run: |
           cp target/${{ matrix.target }}/release/tracerate.exe ${{ matrix.artifact }}
           $hash = (Get-FileHash ${{ matrix.artifact }} -Algorithm SHA256).Hash.ToLower()
-          "$hash  ${{ matrix.artifact }}" | Out-File -Encoding ascii ${{ matrix.artifact }}.sha256
+          # End with LF only: sha256sum reads a CR as part of the file name.
+          "$hash  ${{ matrix.artifact }}`n" | Out-File -Encoding ascii -NoNewline ${{ matrix.artifact }}.sha256
 
       - uses: actions/upload-artifact@v7
         with:
