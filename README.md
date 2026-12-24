@@ -8,7 +8,7 @@
 A no-nonsense CLI internet speed tester, written in Rust. Ported from [tracerate](https://github.com/rushil-b-patel/tracerate) by rushil-b-patel.
 
 ```text
-  tracerate 1.6.0
+  tracerate 1.7.0
 
   Example Telecom · AS64500
   Bengaluru, IN → Cloudflare BLR (Bangalore) · 203.0.113.7
