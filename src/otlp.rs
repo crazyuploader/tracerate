@@ -282,7 +282,7 @@ fn root_cause(error: &dyn std::error::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -338,8 +338,21 @@ mod tests {
         assert!(plain.resource.contains(&pair("service.name", "tracerate")));
     }
 
+    /// Whether `seen` holds the headers and the whole body of a request.
+    fn is_complete(seen: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(seen);
+        let Some((head, _)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |n| n.parse().unwrap());
+        seen.len() >= head.len() + 4 + length
+    }
+
     /// Answers one request with `status` and `body`, and returns what was received.
-    async fn serve(
+    pub async fn serve(
         status: &'static str,
         body: &'static str,
     ) -> (String, tokio::task::JoinHandle<String>) {
@@ -349,7 +362,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut seen = Vec::new();
             let mut buf = [0u8; 4096];
-            while !String::from_utf8_lossy(&seen).ends_with("{\"probe\":1}") {
+            while !is_complete(&seen) {
                 let n = socket.read(&mut buf).await.unwrap();
                 assert!(n > 0, "closed early");
                 seen.extend(&buf[..n]);
@@ -373,6 +386,7 @@ mod tests {
         assert!(seen.starts_with("POST /v1/metrics HTTP/1.1"), "{seen}");
         assert!(seen.contains("content-type: application/json"), "{seen}");
         assert!(seen.contains("x-key: secret"), "{seen}");
+        assert!(seen.ends_with("{\"probe\":1}"), "{seen}");
     }
 
     #[tokio::test]

@@ -74,7 +74,7 @@ The report updates in place while the tests run, then stays in your scrollback. 
 
 Each speed test stops early, after 5 seconds or more, once the speed is stable or 200 MB have moved. On a fast link a full test still uses several hundred MB; use `--max-data` or `--quick` to use less.
 
-Exit codes: `0` on success, `1` if the download measured nothing, `2` on invalid arguments, `3` if the test finished but found a problem (packet loss, severe bufferbloat, high latency or jitter; weaker issues still exit `0`), `130` on Ctrl-C.
+Exit codes: `0` on success, `1` if the download measured nothing, `2` on invalid arguments, `3` if the test finished but found a problem (packet loss, severe bufferbloat, high latency or jitter; weaker issues still exit `0`), `4` if `--otlp` could not send the metrics or the server rejected some of them (replaces `0` and `3`; `tracerate watch` only warns), `130` on Ctrl-C.
 
 ### History
 
