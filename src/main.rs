@@ -243,7 +243,7 @@ mod tests {
             regions: None,
             result: serde_json::json!({ "download_mbps": download_mbps }),
             summary: verdict::VerdictResult {
-                summary: String::new(),
+                summary: String::default(),
                 status: status.to_string(),
                 issues: Vec::new(),
             },
