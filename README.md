@@ -119,6 +119,16 @@ brew install --cask tracerate
 
 Download archives for Linux (AMD64/ARM64), macOS (Intel/ARM64), and Windows (AMD64) from the [releases page](https://github.com/crazyuploader/tracerate/releases).
 
+### Container image
+
+Images for Linux AMD64 and ARM64 are on GitHub Container Registry, tagged with the version and `latest`:
+
+```sh
+docker run --rm --read-only ghcr.io/crazyuploader/tracerate --no-save
+```
+
+The image runs as user `65534` and needs no writable files. The history would be lost with the container, so use `--no-save`.
+
 ### Shell completions
 
 ```sh

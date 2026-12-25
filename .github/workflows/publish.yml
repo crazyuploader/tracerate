@@ -16,7 +16,9 @@ env:
   CFLAGS_x86_64_unknown_linux_musl: -march=x86-64
 
 jobs:
-  build:
+  # Apart from the other builds: when one of those fails, fail-fast cancels the
+  # rest of its matrix, and the container image needs only these two.
+  build-linux:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -31,6 +33,39 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             archive: tracerate_Linux_arm64.tar.gz
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}-${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Install musl tools
+        run: sudo apt-get install -y musl-tools
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package archive
+        run: tar -czf ${{ matrix.archive }} -C target/${{ matrix.target }}/release tracerate
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
           # GitHub is short of ARM64 Macs and cancels jobs that wait too long, so
           # both macOS binaries are built on an Intel Mac.
           - name: macOS ARM64
@@ -55,10 +90,6 @@ jobs:
         with:
           key: ${{ matrix.os }}-${{ matrix.target }}
           cache-on-failure: true
-
-      - name: Install musl tools
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get install -y musl-tools
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -86,9 +117,55 @@ jobs:
           path: ${{ matrix.archive }}
           if-no-files-found: error
 
+  image:
+    name: Push container image
+    needs: build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tracerate_Linux_*
+          path: archives
+          merge-multiple: true
+
+      # The Dockerfile finds each binary by Docker's name for the platform.
+      - name: Unpack binaries
+        run: |
+          mkdir -p dist/amd64 dist/arm64
+          tar -xzf archives/tracerate_Linux_x86_64.tar.gz -C dist/amd64
+          tar -xzf archives/tracerate_Linux_arm64.tar.gz -C dist/arm64
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Check image
+        run: |
+          docker buildx build --load --tag tracerate:check .
+          docker run --rm --read-only tracerate:check --version
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Not build-push-action: it uploads a build record as an artifact, which the
+      # release job would attach to the GitHub release.
+      - name: Build and push
+        run: |
+          docker buildx build --push \
+            --platform linux/amd64,linux/arm64 \
+            --tag "ghcr.io/crazyuploader/tracerate:${GITHUB_REF_NAME#v}" \
+            --tag ghcr.io/crazyuploader/tracerate:latest \
+            .
+
   release:
     name: Create GitHub Release
-    needs: build
+    needs: [build-linux, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
