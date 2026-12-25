@@ -20,6 +20,9 @@ use crate::verdict::{self, VerdictResult};
 /// clap already exits 2 on bad arguments.
 const EXIT_PROBLEM: i32 = 3;
 
+/// Exit code when `--otlp` could not deliver all metrics of a finished run.
+const EXIT_NOT_SENT: i32 = 4;
+
 /// Idle pings: enough that a single lost one stays under the 5% the verdict
 /// calls packet loss.
 const IDLE_PINGS: usize = 30;
@@ -97,6 +100,15 @@ impl Outcome {
             EXIT_PROBLEM
         } else {
             0
+        }
+    }
+
+    /// The exit code when the metrics did not all arrive. Exit 1 stays: having
+    /// measured nothing is the bigger failure.
+    pub fn exit_code_not_sent(&self) -> i32 {
+        match self.exit_code() {
+            1 => 1,
+            _ => EXIT_NOT_SENT,
         }
     }
 

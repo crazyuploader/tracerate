@@ -22,7 +22,7 @@ use clap::Parser;
 
 use cli::{Cli, Command};
 use live::Live;
-use run::Options;
+use run::{Options, Outcome};
 
 /// Runs `tracerate history` and returns the exit code.
 fn show_history(limit: usize, json: bool) -> i32 {
@@ -123,6 +123,17 @@ fn options(cli: &Cli) -> Options {
     }
 }
 
+/// Sends the result as metrics and returns the exit code of the run.
+async fn export(exporter: &otlp::Exporter, opts: &Options, outcome: &Outcome) -> i32 {
+    match exporter.send(opts, outcome).await {
+        Ok(()) => outcome.exit_code(),
+        Err(e) => {
+            eprintln!("error: {e}");
+            outcome.exit_code_not_sent()
+        }
+    }
+}
+
 /// Runs one test, prints the result and returns the exit code.
 async fn test_once(cli: &Cli) -> i32 {
     let opts = options(cli);
@@ -160,12 +171,10 @@ async fn test_once(cli: &Cli) -> i32 {
     }
 
     // After the report: a slow collector must not hold it back.
-    if let Some(endpoint) = &cli.otlp {
-        if let Err(e) = otlp::Exporter::new(endpoint).send(&opts, &outcome).await {
-            eprintln!("warning: {e}");
-        }
+    match &cli.otlp {
+        Some(endpoint) => export(&otlp::Exporter::new(endpoint), &opts, &outcome).await,
+        None => exit_code,
     }
-    exit_code
 }
 
 #[tokio::main]
@@ -202,4 +211,77 @@ async fn main() {
             0
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finished test with this download speed and verdict.
+    fn outcome(download_mbps: f64, status: &str) -> Outcome {
+        Outcome {
+            started: chrono::Local::now(),
+            duration_s: 10,
+            total_bytes: 0,
+            info: info::InfoResult {
+                ip: None,
+                isp: None,
+                city: None,
+                country: None,
+                asn: None,
+                colo: None,
+                colo_city: None,
+            },
+            dns: dns::DnsResult {
+                system_ms: None,
+                public: Vec::new(),
+            },
+            families: None,
+            router: None,
+            ratings: Vec::new(),
+            bufferbloat: None,
+            regions: None,
+            result: serde_json::json!({ "download_mbps": download_mbps }),
+            summary: verdict::VerdictResult {
+                summary: String::new(),
+                status: status.to_string(),
+                issues: Vec::new(),
+            },
+        }
+    }
+
+    /// Exit codes of a good run, one with a problem and one without a download,
+    /// each sent to a server that gives `answer`, or to an address without one.
+    async fn exit_codes(answer: Result<(&'static str, &'static str), &str>) -> [i32; 3] {
+        let opts = options(&Cli::parse_from(["tracerate"]));
+        let mut codes = [0; 3];
+        let runs = [(100.0, "healthy"), (100.0, "problem"), (0.0, "problem")];
+        for (code, (download_mbps, status)) in codes.iter_mut().zip(runs) {
+            let url = match answer {
+                Ok((status, body)) => otlp::tests::serve(status, body).await.0,
+                Err(endpoint) => endpoint.to_string(),
+            };
+            let exporter = otlp::Exporter::new(&url);
+            *code = export(&exporter, &opts, &outcome(download_mbps, status)).await;
+        }
+        codes
+    }
+
+    #[tokio::test]
+    async fn delivered_metrics_keep_the_exit_code() {
+        assert_eq!(exit_codes(Ok(("200 OK", "{}"))).await, [0, 3, 1]);
+        // A warning without rejected values is not a failure.
+        let warned = r#"{"partialSuccess":{"rejectedDataPoints":"0","errorMessage":"slow down"}}"#;
+        assert_eq!(exit_codes(Ok(("200 OK", warned))).await, [0, 3, 1]);
+    }
+
+    #[tokio::test]
+    async fn unsent_metrics_exit_4_unless_nothing_was_measured() {
+        let refused = ("503 Service Unavailable", "");
+        assert_eq!(exit_codes(Ok(refused)).await, [4, 4, 1]);
+        let partial = r#"{"partialSuccess":{"rejectedDataPoints":"2","errorMessage":"too old"}}"#;
+        assert_eq!(exit_codes(Ok(("200 OK", partial))).await, [4, 4, 1]);
+        // Port 0 never accepts a connection.
+        assert_eq!(exit_codes(Err("http://127.0.0.1:0")).await, [4, 4, 1]);
+    }
 }
